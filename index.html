@@ -17,17 +17,38 @@ const MODEL={smooth:'https://storage.googleapis.com/mediapipe-models/pose_landma
 const W=960,H=540,$=id=>document.getElementById(id),video=$('video'),canvas=$('canvas'),ctx=canvas.getContext('2d');
 let stream,landmarker,ready=false,tracking=[],running=false,delegate='GPU',lastFrame=-1,lastInfer=0,frameInterval=85,fps=0,fpsFrames=0,fpsStart=0;
 let clean=0,flagged=0,phase='READY',wentDown=false,kneeFlagDuringRep=false,lastRepAt=0,lastFeedback='',angleSmooth=null,kneeFrames=0,kneeFlagActive=false,poseLastAt=0,sideIdx=0,topRef=165,downFrames=0,upFrames=0,repMin=180,repFlags=new Set(),badBody=0,mode="idle",stableSince=0,lockAcc=null,locked=null,countStart=0,liveC=null,worldT=[],lastOk=0,zig=null,ext=0,peak=0,zhi=0,zlo=0,lastGoodAt=0;
+let kneeEvidence=null;
+function sustainedKneeSupport(side,now){
+  if(!kneeEvidence||kneeEvidence.side!==side||now-kneeEvidence.last>180){
+    kneeEvidence={side,start:now,last:now};
+  }
+  kneeEvidence.last=now;
+  return now-kneeEvidence.start>=200;
+}
 let topShoulderSpan=0,shoulderDropMax=0,repHistory=[],diagArm=null,diagPeakDrop=0,diagDrop=0;
 function status(s){$('status').textContent=s}function message(title,body,show=true){$('messageTitle').textContent=title;$('messageText').textContent=body;$('overlay').classList.toggle('hidden',!show)}
 function buttons(){$('startBtn').disabled=!ready||!['idle','paused'].includes(mode);$('startBtn').textContent=mode==='paused'?'Recalibrate & resume':'Start counting';$('stopBtn').disabled=mode==='idle';$('cameraBtn').disabled=ready;$('csvBtn').disabled=repHistory.length===0}
 function angle(a,b,c){const ab=[a.x-b.x,a.y-b.y],cb=[c.x-b.x,c.y-b.y],dot=ab[0]*cb[0]+ab[1]*cb[1],mag=Math.hypot(...ab)*Math.hypot(...cb);return mag<.00001?NaN:Math.acos(Math.max(-1,Math.min(1,dot/mag)))*180/Math.PI}
-function visible(p,minVis=.32){return p&&p.visibility>minVis&&p.x>=-.08&&p.x<=1.08&&p.y>=-.08&&p.y<=1.08}
+const MIN_VISIBILITY=.5, MAX_REP_GAP_MS=250, MIN_REP_COVERAGE=.8;
+let repSamples=0, missedSamples=0;
+function beginAttempt(now){
+  repStart=now;
+  repSamples=1;
+  missedSamples=0;
+}
+function visible(p){
+  return !!p&&Number.isFinite(p.visibility)&&p.visibility>=MIN_VISIBILITY&&
+    Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=0&&p.x<=1&&p.y>=0&&p.y<=1;
+}
 const SIDES=[[11,13,15,23,25,27],[12,14,16,24,26,28]];
 function pickSide(p){
+  if($('view').value==='side'&&locked)return {pts:SIDES[sideAtLock].map(i=>p[i]),idx:sideAtLock};
   const sc=SIDES.map(ix=>ix.reduce((n,i)=>n+(p[i]?.visibility||0),0));
   if(!['run','countdown'].includes(mode)&&sc[1-sideIdx]>sc[sideIdx]+.5)sideIdx=1-sideIdx;
   const primary=SIDES[sideIdx].map(i=>p[i]);
   const alt=SIDES[1-sideIdx].map(i=>p[i]);
+  const armOk=side=>side.slice(0,3).every(visible);
+  if(armOk(primary)!==armOk(alt))return armOk(primary)?{pts:primary,idx:sideIdx}:{pts:alt,idx:1-sideIdx};
   return primary.filter(pt=>visible(pt)).length>=alt.filter(pt=>visible(pt)).length?{pts:primary,idx:sideIdx}:{pts:alt,idx:1-sideIdx};
 }
 function updateStats(){$('reps').textContent=clean+flagged;$('flagged').textContent=clean+' · '+flagged;$('phase').textContent=phase;$('angle').textContent=angleSmooth==null?'—':Math.round(angleSmooth)+'°';$('csvBtn').disabled=repHistory.length===0}
@@ -41,16 +62,14 @@ function flY(l,x){
   const rawSlope=cl((l.fy-l.hy)/dx,-.22,.22);
   return cl(base+rawSlope*(x-(l.hx+l.fx)/2),.2,1.02);
 }
-const lowest=(p,g,minV=.42)=>{const v=g.map(i=>p[i]).filter(c=>c&&c.visibility>minV&&c.x>=.02&&c.x<=.98&&c.y>=.05&&c.y<=.99);return v.length?v.reduce((a,b)=>b.y>a.y?b:a):null};
+const lowest=(p,g)=>{const v=g.map(i=>p[i]).filter(c=>visible(c)&&c.x>=.02&&c.x<=.98&&c.y>=.05&&c.y<=.99);return v.length?v.reduce((a,b)=>b.y>a.y?b:a):null};
 const OE={};
 function oe(k,x,t){const st=OE[k]||(OE[k]={});if(!st.t||t-st.t>1000){st.t=t;st.x=x;st.dx=0;return x}const dt=Math.max(.001,(t-st.t)/1000),al=c=>{const r=6.2832*c*dt;return r/(r+1)};st.dx+=al(.8)*((x-st.x)/dt-st.dx);st.x+=al(1.1+5*Math.abs(st.dx))*(x-st.x);st.t=t;return st.x}
-function smoothLm(l,k,t){return l.map((p,i)=>{
+function smoothLm(l,k,t,image=l){return l.map((p,i)=>{
   if(i<11)return p;
-  const px=OE[k+i+'x'],py=OE[k+i+'y'],pz=OE[k+i+'z'];
-  const prev=px&&py?{x:px.x,y:py.x,z:pz?.x}:null;
-  // Dampen sudden single-frame jumps that often happen in low/uneven lighting
-  if(k==='i'&&prev&&Number.isFinite(prev.x)&&Number.isFinite(prev.y)&&Math.hypot(p.x-prev.x,p.y-prev.y)>.22&&p.visibility<.45){
-    return {x:prev.x,y:prev.y,z:prev.z??(p.z||0),visibility:p.visibility*.7};
+  // Reject raw observations before smoothing can hide a frame boundary crossing.
+  if(!visible(image[i])||![p.x,p.y,p.z??0].every(Number.isFinite)){
+    return k==='i'?{...p,visibility:0}:null;
   }
   return {x:oe(k+i+'x',p.x,t),y:oe(k+i+'y',p.y,t),z:oe(k+i+'z',p.z||0,t),visibility:p.visibility};
 })}
@@ -69,7 +88,7 @@ const sceneCanvas=document.createElement('canvas');sceneCanvas.width=64;sceneCan
 function sceneSample(pts){if(video.readyState<2)return null;sceneCtx.drawImage(video,0,0,64,36);const d=sceneCtx.getImageData(0,0,64,36).data,g=[];for(let i=0;i<d.length;i+=4)g.push(.299*d[i]+.587*d[i+1]+.114*d[i+2]);const p=(pts||[]).filter(pt=>visible(pt)),xs=p.map(v=>v.x),ys=p.map(v=>v.y),box=p.length?[Math.min(...xs)-.14,Math.max(...xs)+.14,Math.min(...ys)-.16,Math.max(...ys)+.16]:null;const e=[];for(let y=2;y<34;y++)for(let x=2;x<62;x++){const i=y*64+x;if(box&&x/64>box[0]&&x/64<box[1]&&y/36>box[2]&&y/36<box[3])continue;const dx=g[i+1]-g[i-1],dy=g[i+64]-g[i-64];e.push({i,dx,dy})}return {e,g}}
 function lockScene(pts){sceneRef=sceneSample(pts);sceneBad=0;sceneCheckAt=0}
 function sceneMoved(pts,now){if(!sceneRef||now-sceneCheckAt<240)return false;sceneCheckAt=now;const a=sceneSample(pts);if(!a)return false;const avail=new Set(a.e.map(v=>v.i));let diff=0,energy=0,n=0;for(const v of sceneRef.e){if(!avail.has(v.i)||Math.hypot(v.dx,v.dy)<12)continue;const i=v.i,dx=a.g[i+1]-a.g[i-1],dy=a.g[i+64]-a.g[i-64];diff+=Math.hypot(dx-v.dx,dy-v.dy);energy+=Math.hypot(v.dx,v.dy);n++}const bad=n>=35&&diff/Math.max(1,energy)>1.12;sceneBad=bad?sceneBad+1:0;return sceneBad>=CAMERA_GRACE_CHECKS}
-function clearRep(){diagPeakDrop=0;zig=null;repFlags=new Set();repStart=0;topHold=0;bottomHold=0;ext=0;peak=0;shoulderDropMax=0}
+function clearRep(){kneeEvidence=null;diagPeakDrop=0;zig=null;repFlags=new Set();repStart=0;topHold=0;bottomHold=0;ext=0;peak=0;shoulderDropMax=0}
 function pauseCounting(reason){if(!['run','countdown'].includes(mode))return;running=false;mode='paused';clearRep();phase='PAUSED';locked=null;sceneRef=null;stableSince=0;supportBadAt=0;resetIssues();buttons();updateStats();message('Counting paused',reason+' Select Recalibrate & resume to lock the floor again. Your reps are saved.');status(reason)}
 function supportState(pts){
   if(!locked||!handRef.length)return 'unknown';
@@ -77,7 +96,7 @@ function supportState(pts){
   const threshold=Math.max(.15,.25*lockSpan);
   let seen=0,moved=0;
   for(const r of handRef){
-    const p=pts[r.i];if(!visible(p,.25))continue;
+    const p=pts[r.i];if(!visible(p))continue;
     seen++;
     const delta=Math.hypot((p.x-r.x)*aspect,p.y-r.y);
     if(delta>threshold)moved++;
@@ -92,7 +111,7 @@ function computeArmAngle(pts,wpts,ar,viewMode,activeIdx){
   const sidesToCheck=viewMode==='side'?[activeIdx]:[0,1];
   for(const idx of sidesToCheck){
     const [si,ei,wi]=SIDES[idx];
-    if(!visible(pts[si],.28)||!visible(pts[ei],.28)||!visible(pts[wi],.28))continue;
+    if(!visible(pts[si])||!visible(pts[ei])||!visible(pts[wi]))continue;
     let a=NaN;
     if((viewMode==='3d'||viewMode==='front')&&wpts&&wpts[si]&&wpts[ei]&&wpts[wi]){
       a=angle3(wpts[si],wpts[ei],wpts[wi]);
@@ -106,7 +125,7 @@ function computeArmAngle(pts,wpts,ar,viewMode,activeIdx){
   if(viewMode==='3d'){
     const best=angles.slice().sort((a,b)=>b.vis-a.vis)[0];
     const preferred=angles.find(v=>v.idx===diagArm);
-    if(!preferred||preferred.vis<.35&&best.vis>preferred.vis+.20)diagArm=best.idx;
+    if(!preferred)diagArm=best.idx;
     return (angles.find(v=>v.idx===diagArm)||best).a;
   }
   if(angles.length===1)return angles[0].a;
@@ -118,6 +137,10 @@ function computeArmAngle(pts,wpts,ar,viewMode,activeIdx){
 }
 function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode){
   if(now-lastRepAt<300)return;
+  if(!repSamples||1-missedSamples/repSamples<MIN_REP_COVERAGE){
+    lastFeedback='Rep skipped due to unreliable tracking. Keep your arm in frame.';
+    return;
+  }
   const depthTarget=Number($('depth').value);
   if(viewMode==='3d'?extAngle>depthTarget:extAngle>=depthTarget-2||(peakAngle-extAngle)<35)flagsSet.add('shallow depth');
   const why=[...flagsSet];
@@ -138,31 +161,39 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode){
 }
 function analyze(pts,wpts,now){
   const viewMode=$('view').value;
-  const lost=m=>{if(['run','countdown'].includes(mode))guardIssue('lost',m,now,LOST_POSE_GRACE);if(mode==='setup'&&now-lastOk>500){stableSince=0;message('Get in push-up position',m)}$('kneeStatus').textContent='not tracked';$('diagnostics').textContent=m};
+  const inAttempt=running&&(zig==='down'||zig==='return');
+  if(inAttempt)repSamples++;
+  const lost=m=>{
+    if(inAttempt)missedSamples++;
+    kneeEvidence=null;kneeFrames=badBody=topHold=0;kneeFlagActive=false;
+    $('angle').textContent='—';
+    if(mode==='setup')stableSince=0;
+    if(['run','countdown'].includes(mode))guardIssue('lost',m,now,LOST_POSE_GRACE);if(mode==='setup'&&now-lastOk>500){stableSince=0;message('Get in push-up position',m)}$('kneeStatus').textContent='not tracked';$('diagnostics').textContent=m};
   if(!pts)return lost('Move back slightly and keep your full body in view.');
   const picked=pickSide(pts);
   const s=picked.pts, activeIdx=picked.idx;
   const [shoulder,elbow,wrist,hip,knee,ankle]=s;
-  const upperOk=visible(shoulder,.28)&&visible(elbow,.28)&&visible(wrist,.28);
-  const altUpperOk=SIDES[1-activeIdx].slice(0,3).every(i=>visible(pts[i],.28));
-  if(!upperOk&&!altUpperOk)return lost('Keep your shoulder, elbow, and wrist clearly visible.');
+  const upperOk=visible(shoulder)&&visible(elbow)&&visible(wrist);
+  if(!upperOk)return lost('Keep your shoulder, elbow, and wrist clearly visible.');
   const ar=video.videoWidth&&video.videoHeight?video.videoWidth/video.videoHeight:16/9,q=p=>({x:p.x*ar,y:p.y});
   const raw=computeArmAngle(pts,wpts,ar,viewMode,activeIdx);
   if(!Number.isFinite(raw))return lost('Pose angle temporarily unavailable.');
+  if(running&&now-lastGoodAt>MAX_REP_GAP_MS){
+    if(inAttempt)lastFeedback='Rep skipped after a tracking gap.';
+    clearRep();angleSmooth=null;diagDrop=0;kneeFrames=badBody=0;
+  }
   angleSmooth=angleSmooth==null?raw:angleSmooth*.45+raw*.55;
-  const hasHip=visible(hip,.28)||visible(pts[SIDES[1-activeIdx][3]],.28);
-  const hasKnee=visible(knee,.28);
-  const hasAnkle=visible(ankle,.28)||visible(pts[SIDES[1-activeIdx][5]],.28);
+  const hasHip=visible(hip);
+  const hasKnee=visible(knee);
+  const hasAnkle=visible(ankle);
   const hasLeg=hasHip&&hasKnee&&hasAnkle;
-  const diagLeg=viewMode==='3d'&&[23,24].some(i=>visible(pts[i],.22))&&[25,26].some(i=>visible(pts[i],.22))&&[27,28,29,30,31,32].some(i=>visible(pts[i],.22));
-  const w=(viewMode==='3d'||viewMode==='front')&&wpts?SIDES[activeIdx].map(i=>wpts[i]):null;
+  const diagLeg=viewMode==='3d'&&[23,24].some(i=>visible(pts[i]))&&[25,26].some(i=>visible(pts[i]))&&[27,28,29,30,31,32].some(i=>visible(pts[i]));
+  const w=(viewMode==='3d'||viewMode==='front')&&wpts&&SIDES[activeIdx].every(i=>wpts[i])?SIDES[activeIdx].map(i=>wpts[i]):null;
   const ang=(i,j,k)=>w?angle3(w[i],w[j],w[k]):angle(q(s[i]),q(s[j]),q(s[k]));
   const kneeAngle=hasLeg?ang(3,4,5):NaN;
-  const refShoulder=visible(shoulder,.28)?shoulder:pts[SIDES[1-activeIdx][0]];
-  const refWrist=visible(wrist,.28)?wrist:pts[SIDES[1-activeIdx][2]];
-  const refHip=visible(hip,.28)?hip:pts[SIDES[1-activeIdx][3]];
-  const diagShoulders=[11,12].filter(i=>visible(pts[i],.25)).map(i=>pts[i].y);
-  const diagWrists=[15,16].filter(i=>visible(pts[i],.25)).map(i=>pts[i].y);
+  const refShoulder=shoulder,refWrist=wrist,refHip=hip;
+  const diagShoulders=[11,12].filter(i=>visible(pts[i])).map(i=>pts[i].y);
+  const diagWrists=[15,16].filter(i=>visible(pts[i])).map(i=>pts[i].y);
   const avg=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
   const diagSpan=diagShoulders.length&&diagWrists.length?avg(diagWrists)-avg(diagShoulders):refWrist.y-refShoulder.y;
   const shoulderToWristY=Math.max(.04,viewMode==='3d'?diagSpan:refWrist.y-refShoulder.y);
@@ -179,14 +210,15 @@ function analyze(pts,wpts,now){
     flat=Math.abs(B.y-A.y)<.75*L;
     if(flat&&hasHip){const h=q(refHip),t=((h.x-A.x)*(B.x-A.x)+(h.y-A.y)*(B.y-A.y))/(L*L);hipOff=(h.y-(A.y+t*(B.y-A.y)))/L}
   }
+  if(!hasLeg){hipOff=NaN;badBody=0}
   badBody=viewMode!=='front'&&Number.isFinite(hipOff)&&Math.abs(hipOff)>.12?Math.min(8,badBody+1):Math.max(0,badBody-1);
-  const bodyFlag=viewMode!=='front'&&badBody>=5;
-  const hp=lowest(pts,[...HAND[0],...HAND[1]],.38)||lowest(pts,HAND[activeIdx],.32);
-  const fp=viewMode==='front'?(lowest(pts,[...FOOT[0],...FOOT[1]],.42)||hp):viewMode==='3d'?(lowest(pts,FOOT[activeIdx],.25)||lowest(pts,[...FOOT[0],...FOOT[1]],.25)):lowest(pts,FOOT[activeIdx],.42);
+  const bodyFlag=Number.isFinite(hipOff)&&badBody>=5;
+  const hp=lowest(pts,viewMode==='side'?HAND[activeIdx]:[...HAND[0],...HAND[1]]);
+  const fp=viewMode==='front'?(lowest(pts,[...FOOT[0],...FOOT[1]])||hp):viewMode==='3d'?(lowest(pts,FOOT[activeIdx])||lowest(pts,[...FOOT[0],...FOOT[1]])):lowest(pts,FOOT[activeIdx]);
   const lv=hp&&fp?{hx:hp.x,hy:hp.y,fx:fp.x,fy:fp.y}:null;liveC=lv&&!locked?{hp,fp}:null;
   if(viewMode==='3d'&&diagLeg&&hp&&fp&&shoulderToWristY>.045){
-    const hips=[23,24].filter(i=>visible(pts[i],.22)).map(i=>pts[i].y);
-    const knees=[25,26].filter(i=>visible(pts[i],.22)).map(i=>pts[i].y);
+    const hips=[23,24].filter(i=>visible(pts[i])).map(i=>pts[i].y);
+    const knees=[25,26].filter(i=>visible(pts[i])).map(i=>pts[i].y);
     flat=flat||(avg(hips)<fp.y+.06&&avg(knees)<fp.y+.08&&Math.abs(hp.y-fp.y)<.42);
   }
   const fl=locked||lv;
@@ -195,17 +227,26 @@ function analyze(pts,wpts,now){
     const groundY=fl?flY(fl,knee.x):Number($('floor').value)/100;
     clr=L>.08?(groundY-knee.y)/L:(groundY-knee.y);
   }
-  const possibleKnee=viewMode!=='front'&&hasKnee&&(
+  const possibleKnee=viewMode!=='front'&&hasLeg&&(
     (Number.isFinite(clr)&&clr<.085)||
     (Number.isFinite(kneeAngle)&&kneeAngle<162&&(!Number.isFinite(clr)||clr<.14))
   );
-  kneeFrames=possibleKnee?Math.min(5,kneeFrames+1):Math.max(0,kneeFrames-1);
+  kneeFrames=!hasLeg?0:possibleKnee?Math.min(5,kneeFrames+1):Math.max(0,kneeFrames-1);
   kneeFlagActive=viewMode==='3d'?(kneeFrames>=3&&Number.isFinite(kneeAngle)&&kneeAngle<155&&Number.isFinite(clr)&&clr<.075):viewMode!=='front'&&(possibleKnee||kneeFrames>=1);
-  if(viewMode==='front'){
+  // Raised feet can invalidate the hand-to-foot floor estimate in diagonal view.
+  // Require consecutive observations of the same leg during a rep.
+  const raisedFoot=viewMode==='3d'&&running&&(zig==='down'||zig==='return')&&
+    w&&visible(hip)&&hasKnee&&visible(ankle)&&kneeAngle<155&&knee.y-ankle.y>.04;
+  if(!raisedFoot)kneeEvidence=null;
+  const likelySupported=raisedFoot&&sustainedKneeSupport(activeIdx,now);
+  if(likelySupported&&!kneeFlagActive){
+    $('kneeStatus').textContent='possible knee support';
+    $('kneeStatus').style.color='#ffb786';
+  }else if(viewMode==='front'){
     $('kneeStatus').textContent='not checked (front)';
     $('kneeStatus').style.color='#a9bdd0';
   }else{
-    $('kneeStatus').textContent=kneeFlagActive?'ON GROUND (flagging)':(Number.isFinite(clr)&&clr<.085)?'near floor':hasKnee?'clear':'not in frame';
+    $('kneeStatus').textContent=kneeFlagActive?'ON GROUND (flagging)':(Number.isFinite(clr)&&clr<.085)?'near floor':hasLeg?'clear':'not tracked';
     $('kneeStatus').style.color=kneeFlagActive?'#ffb786':'#95ffca';
   }
   if(['run','countdown'].includes(mode)){
@@ -214,7 +255,8 @@ function analyze(pts,wpts,now){
     let issue='',why='',grace=LOST_POSE_GRACE;
     if(handState==='moved'){issue='hand';why='Hands moved significantly from starting position.';grace=LARGE_MOVE_GRACE}
     else if(handState==='unknown'){issue='lost';why='Hand landmarks temporarily unavailable.'}
-    if(issue){guardIssue(issue,why,now,grace);return}
+    if(issue){if(inAttempt)missedSamples++;kneeEvidence=null;guardIssue(issue,why,now,grace);return}
+    if(issueSince&&running)status('Counting resumed.');
     resetIssues();lastValidPoseAt=now;
   }
   if(mode==='setup'){
@@ -235,7 +277,7 @@ function analyze(pts,wpts,now){
         const a=lockAcc,n=a.n;
         locked={hx:a.hx/n,hy:a.hy/n,fx:a.fx/n,fy:a.fy/n};
         sideAtLock=activeIdx;
-        handRef=[15,16].filter(i=>visible(pts[i],.28)).map(i=>({i,x:pts[i].x,y:pts[i].y}));
+        handRef=[15,16].filter(i=>visible(pts[i])).map(i=>({i,x:pts[i].x,y:pts[i].y}));
         if(!handRef.length){stableSince=0;locked=null;return}
         topRef=cl(angleSmooth,viewMode==='3d'?110:135,178);
         diagDrop=0;
@@ -246,9 +288,8 @@ function analyze(pts,wpts,now){
       }else message('Hold still…','Locking ground baseline.');
     }
   }
-  const gap=now-lastGoodAt;lastGoodAt=now;
+  lastGoodAt=now;
   if(running){
-    if(gap>LOST_POSE_GRACE)clearRep();
     const a=angleSmooth,top=Math.max(125,topRef-22);
     const currentSpan=Math.max(.02,refWrist.y-refShoulder.y);
     const dropRatio=topShoulderSpan>0?cl(1-currentSpan/topShoulderSpan,0,1):0;
@@ -263,15 +304,22 @@ function analyze(pts,wpts,now){
       }else if(zig==='up'){
         peak=Math.max(peak,a);
         if(diagDrop>=.16||(peak-a>=18&&diagDrop>=.07)){
-          zig='down';repStart=now;ext=a;diagPeakDrop=diagDrop;shoulderDropMax=diagDrop;topHold=0;repFlags=new Set();phase='DOWN';
+          zig='down';beginAttempt(now);ext=a;diagPeakDrop=diagDrop;shoulderDropMax=diagDrop;topHold=0;repFlags=new Set();phase='DOWN';
         }
       }else{
         ext=Math.min(ext,a);diagPeakDrop=Math.max(diagPeakDrop,diagDrop);shoulderDropMax=diagPeakDrop;
-        if(kneeFlagActive)repFlags.add('knees down');
+        if(kneeFlagActive){
+          repFlags.delete('possible knee support');
+          repFlags.add('knees down');
+        }else if(likelySupported&&!repFlags.has('knees down')){
+          repFlags.add('possible knee support');
+        }
         if(bodyFlag)repFlags.add(hipOff>0?'hips sagging':'hips piked');
         const meaningful=diagPeakDrop>=.24||(peak-ext>=25&&diagPeakDrop>=.10);
         if(meaningful&&(diagPeakDrop-diagDrop>=.08||a-ext>=12)){zig='return';phase='UP';}
-        topHold=atTop?topHold+1:0;
+        // Shallow descents can still be inside the top band. Wait for recovery.
+        const recovered=diagDrop<=diagPeakDrop*.55 && (a>=peak-16||diagDrop<.075);
+        topHold=atTop&&recovered?topHold+1:0;
         if(topHold>=2){
           if(meaningful&&zig==='return'&&now-repStart>=200)recordRep(ext,peak,diagPeakDrop,repFlags,now,viewMode);
           clearRep();zig='up';peak=a;phase='UP';
@@ -284,7 +332,7 @@ function analyze(pts,wpts,now){
       peak=Math.max(peak,a);
       if(kneeFlagActive)repFlags.add('knees down');
       if(a<peak-10||(viewMode==='front'&&dropRatio>=.14)){
-        zig='down';repStart=now;ext=a;shoulderDropMax=dropRatio;bottomHold=1;topHold=0;
+        zig='down';beginAttempt(now);ext=a;shoulderDropMax=dropRatio;bottomHold=1;topHold=0;
         if(kneeFlagActive)repFlags.add('knees down');
         if(bodyFlag)repFlags.add(hipOff>0?'hips sagging':'hips piked');
         phase='DOWN';
@@ -311,11 +359,11 @@ function analyze(pts,wpts,now){
   updateStats();
 }
 function render(){ctx.fillStyle='#101b2a';ctx.fillRect(0,0,W,H);if(video.readyState>=2){ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,W,H);ctx.restore();ctx.fillStyle='#07152235';ctx.fillRect(0,0,W,H)}else{ctx.fillStyle='#c4d5e8';ctx.font='22px system-ui';ctx.textAlign='center';ctx.fillText('Enable camera to see yourself',W/2,H/2)}
-  if(tracking.length&&$('skeleton').checked){const pts=tracking[0];ctx.lineWidth=3;ctx.strokeStyle='#6df9bd';for(const c of PoseLandmarker.POSE_CONNECTIONS){const a=pts[c.start],b=pts[c.end];if(visible(a,.28)&&visible(b,.28)){ctx.beginPath();ctx.moveTo((1-a.x)*W,a.y*H);ctx.lineTo((1-b.x)*W,b.y*H);ctx.stroke()}}for(const i of [11,12,13,14,15,16,19,20,23,24,25,26,27,28,31,32]){const p=pts[i];if(visible(p,.28)){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,6,0,Math.PI*2);ctx.fillStyle=[25,26].includes(i)?'#ffbb82':'#89f5fb';ctx.fill()}}}
+  if(tracking.length&&$('skeleton').checked){const pts=tracking[0];ctx.lineWidth=3;ctx.strokeStyle='#6df9bd';for(const c of PoseLandmarker.POSE_CONNECTIONS){const a=pts[c.start],b=pts[c.end];if(visible(a)&&visible(b)){ctx.beginPath();ctx.moveTo((1-a.x)*W,a.y*H);ctx.lineTo((1-b.x)*W,b.y*H);ctx.stroke()}}for(const i of [11,12,13,14,15,16,19,20,23,24,25,26,27,28,31,32]){const p=pts[i];if(visible(p)){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,6,0,Math.PI*2);ctx.fillStyle=[25,26].includes(i)?'#ffbb82':'#89f5fb';ctx.fill()}}}
   if(locked){const yAt=x=>flY(locked,x);ctx.save();ctx.strokeStyle='#5ee7ff';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(W,yAt(0)*H);ctx.lineTo(0,yAt(1)*H);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#5ee7ff';for(const [x,y] of [[locked.hx,locked.hy],[locked.fx,locked.fy]]){ctx.beginPath();ctx.arc((1-x)*W,y*H,7,0,7);ctx.fill()}ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('GROUND (locked)',12,Math.max(22,Math.min(yAt(0),yAt(1))*H-12));ctx.restore()}
   else{const y=Number($('floor').value)/100*H;ctx.save();ctx.strokeStyle='#ffdf78';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#ffdf78';ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('FLOOR (slider fallback)',12,Math.max(22,y-12));if(liveC)for(const p of [liveC.hp,liveC.fp]){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,6,0,7);ctx.fill()}ctx.restore()}
 }
-function loop(now){if(['run','countdown'].includes(mode)&&poseLastAt&&now-poseLastAt>LOST_POSE_GRACE)guardIssue('lost','Camera frames or pose tracking stopped.',now,LOST_POSE_GRACE);tick();if(ready&&video.readyState>=2&&video.currentTime!==lastFrame&&now-lastInfer>=frameInterval){try{const start=performance.now(),result=landmarker.detectForVideo(video,start);tracking=(result.landmarks||[]).map(l=>smoothLm(l,'i',start));worldT=(result.worldLandmarks||[]).map(l=>smoothLm(l,'w',start));lastInfer=performance.now();lastFrame=video.currentTime;fpsFrames++;if(!fpsStart)fpsStart=lastInfer;if(lastInfer-fpsStart>1100){fps=fpsFrames*1000/(lastInfer-fpsStart);fpsFrames=0;fpsStart=lastInfer}$('fps').textContent=fps.toFixed(1);analyze(tracking[0]||null,worldT[0]||null,lastInfer);poseLastAt=lastInfer}catch(e){status('Pose inference failed: '+e.message)}}render();requestAnimationFrame(loop)}
+function loop(now){if(['run','countdown'].includes(mode)&&poseLastAt&&now-poseLastAt>LOST_POSE_GRACE)guardIssue('lost','Camera frames or pose tracking stopped.',now,LOST_POSE_GRACE);tick();if(ready&&video.readyState>=2&&video.currentTime!==lastFrame&&now-lastInfer>=frameInterval){try{const start=performance.now(),result=landmarker.detectForVideo(video,start);tracking=(result.landmarks||[]).map(l=>smoothLm(l,'i',start));worldT=(result.worldLandmarks||[]).map((l,i)=>smoothLm(l,'w',start,tracking[i]||[]));lastInfer=performance.now();lastFrame=video.currentTime;fpsFrames++;if(!fpsStart)fpsStart=lastInfer;if(lastInfer-fpsStart>1100){fps=fpsFrames*1000/(lastInfer-fpsStart);fpsFrames=0;fpsStart=lastInfer}$('fps').textContent=fps.toFixed(1);analyze(tracking[0]||null,worldT[0]||null,lastInfer);poseLastAt=lastInfer}catch(e){status('Pose inference failed: '+e.message)}}render();requestAnimationFrame(loop)}
 $('cameraBtn').onclick=async()=>{const b=$('cameraBtn');b.disabled=true;status('Opening camera and loading pose model…');try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera requires an HTTPS website.');const smooth=$('mode').value==='smooth';frameInterval=smooth?50:20;stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:360},frameRate:{ideal:smooth?24:30},facingMode:'user'},audio:false});video.srcObject=stream;await video.play();const vision=await FilesetResolver.forVisionTasks(WASM);delegate=$('processor').value;try{landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:MODEL[$('mode').value],delegate},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.45,minTrackingConfidence:.45})}catch(err){if(delegate!=='GPU')throw err;delegate='CPU';status('GPU initialization failed; using CPU.');landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:MODEL[$('mode').value],delegate},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.45,minTrackingConfidence:.45})}ready=true;buttons();message('Camera ready','Check that your full body is visible and align the yellow line with the floor.');status('Camera and pose model ready.')}catch(e){b.disabled=false;status('Setup failed: '+e.message);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}}};
 $('startBtn').onclick=()=>{if(!ready)return;mode='setup';running=false;locked=null;stableSince=0;sceneRef=null;handRef=[];supportBadAt=0;resetIssues();lastValidPoseAt=0;lastOk=0;clearRep();phase='SETUP';wentDown=false;zig=null;repFlags=new Set();lastFeedback='';angleSmooth=null;kneeFrames=0;badBody=0;diagArm=null;diagDrop=0;topShoulderSpan=0;shoulderDropMax=0;message('Get in push-up position','Arms and legs straight, knees off the floor to lock the ground.');buttons();status('Waiting for initial plank lock…')};
 $('stopBtn').onclick=()=>{mode='idle';running=false;locked=null;phase='READY';buttons();message('Session stopped',`${clean} clean · ${flagged} flagged reps${repHistory.length?' — click Download CSV to save your set.':''}`);status('Stopped. Your counts remain visible.')};
@@ -345,3 +393,4 @@ $('fullscreen').onclick=async()=>{try{if(document.fullscreenElement)await docume
 document.addEventListener('fullscreenchange',()=>{$('fullscreen').textContent=document.fullscreenElement?'⛶ Exit Full Screen':'⛶ Full Screen'});
 window.addEventListener('pagehide',()=>stream?.getTracks().forEach(t=>t.stop()));$('mode').value=/iPad|iPhone|iPod|Macintosh.*Mobile/i.test(navigator.userAgent)?'smooth':'standard';updateStats();requestAnimationFrame(loop);
 </script></body></html>
+
