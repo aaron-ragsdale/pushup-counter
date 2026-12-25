@@ -29,10 +29,10 @@
 <p class="small">Labels and targets are for comparison only. Download one CSV for all trials before resetting or leaving this page.</p>
 </div>
 </section>
-<div class="stats"><div class="stat"><small>Total reps</small><strong id="reps">0</strong></div><div class="stat"><small>Clean · Flagged</small><strong id="flagged">0</strong></div><div class="stat"><small>Uncertain</small><strong id="uncertain">0</strong></div><div class="stat"><small>Movement phase</small><strong id="phase">—</strong></div><div class="stat"><small>Elbow angle</small><strong id="angle">—</strong></div></div>
-<div class="stage" id="stage"><video id="video" autoplay muted playsinline hidden></video><canvas id="canvas" width="960" height="540" aria-label="Live camera, pose and calibrated floor line"></canvas><div class="overlay" id="overlay"><div class="msg"><h2 id="messageTitle">Ready to count?</h2><p id="messageText">Position your camera diagonal or to your side around floor height for full-body form checks, or straight-on to track upper-body reps and elbow depth.</p></div></div><div id="progress"></div><div class="hud">Knees: <strong id="kneeStatus">not tracking</strong> · Pose: <strong id="fps">—</strong> FPS</div><button id="fullscreen" class="full">⛶ Full Screen</button></div>
+<div class="stats"><div class="stat"><small>Total reps</small><strong id="reps">0</strong><span id="depthCount" style="font-size:12px;color:#9edfc7">0 passed depth</span></div><div class="stat"><small>Clean · Flagged</small><strong id="flagged">0</strong></div><div class="stat"><small>Form uncertain</small><strong id="uncertain">0</strong></div><div class="stat"><small>Movement phase</small><strong id="phase">—</strong></div><div class="stat"><small>Elbow angle</small><strong id="angle">—</strong></div></div>
+<div id="lastCheck" aria-live="polite" style="color:#9edfc7;font-size:14px;margin-bottom:8px"></div><div class="stage" id="stage"><video id="video" autoplay muted playsinline hidden></video><canvas id="canvas" width="960" height="540" aria-label="Live camera, pose and calibrated floor line"></canvas><div class="overlay" id="overlay"><div class="msg"><h2 id="messageTitle">Ready to count?</h2><p id="messageText">Position your camera diagonal or to your side around floor height for full-body form checks, or straight-on to track upper-body reps and elbow depth.</p></div></div><div id="progress"></div><div class="hud">Knees: <strong id="kneeStatus">not tracking</strong> · Pose: <strong id="fps">—</strong> FPS</div><button id="fullscreen" class="full">⛶ Full Screen</button></div>
 <div class="controls"><button id="cameraBtn">Enable camera</button><label>Performance <select id="mode"><option value="smooth">Smooth (iPad)</option><option value="standard">Standard (Mac)</option></select></label><label>Processor <select id="processor"><option value="GPU">GPU</option><option value="CPU">CPU</option></select></label><label>View <select id="view"><option value="3d" selected>Diagonal (3D)</option><option value="side">Side-on (2D)</option><option value="front">Straight-on (Front)</option></select></label><button class="primary" id="startBtn" disabled>Start counting</button><button id="stopBtn" disabled>Stop</button><button id="resetBtn">Reset counts</button><button id="csvBtn" disabled>Download CSV</button><label><input type="checkbox" id="skeleton" checked> Show skeleton</label></div>
-<div class="info"><section class="panel"><h3>Set your floor line</h3><p>Hold a straight plank through calibration and the countdown. The app uses your starting position as the hip reference. Keep your arms and legs visible.</p><label for="floor">Floor position: <strong id="floorValue">85%</strong> down the camera image</label><input id="floor" type="range" min="50" max="98" value="85" step="1"><p class="small">The line is an image-based reference, not a physical floor sensor. Works best with even front/side lighting and the camera low near floor height.</p></section><section class="panel"><h3>Tracking & counting</h3><p id="diagnostics">Turn on your camera to begin.</p><p id="feedback">Go to a straight-arm plank to arm the counter; lower until your elbows bend and push back up.</p><p><label for="depth">Depth target: elbow at or below <strong id="depthValue">100°</strong> at the bottom</label><input id="depth" type="range" min="70" max="135" value="100" step="5"></p><p class="small">Reps above the target still count. A miss under 1° or a gap in depth tracking can make depth uncertain.</p><p class="status" id="status" aria-live="polite"></p><p class="small">Uncertain reps count toward your total when the movement is clear but form data is incomplete. A supported flag still appears if another check is unavailable. Front view checks depth only. Tracking gaps can cause a rep to be skipped.</p></section></div>
+<div class="info"><section class="panel"><h3>Camera setup</h3><p>Hold a straight plank through calibration and the countdown. The app uses your starting position as the hip reference. Keep your arms and legs visible.</p><div id="floorTools" hidden><label for="floor">Floor position: <strong id="floorValue">85%</strong> down the camera image</label><input id="floor" type="range" min="50" max="98" value="85" step="1"><p class="small">The line is an image-based reference, not a physical floor sensor. Works best with even front/side lighting and the camera low near floor height.</p></div><p id="anchorHelp">In diagonal view the short marks show hand and foot positions. Keep one shoulder, hip, knee and ankle on the same side in view. Move back if your feet are cut off.</p></section><section class="panel"><h3>Tracking & counting</h3><p id="diagnostics">Turn on your camera to begin.</p><p id="feedback">Go to a straight-arm plank to arm the counter; lower until your elbows bend and push back up.</p><p><label for="depth">Depth target: elbow at or below <strong id="depthValue">100°</strong> at the bottom</label><input id="depth" type="range" min="70" max="135" value="100" step="5"></p><p class="small">Reps above the target still count. A miss under 1° or a gap in depth tracking can make depth uncertain.</p><p class="status" id="status" aria-live="polite"></p><p class="small">Uncertain reps count toward your total when the movement is clear but form data is incomplete. A supported flag still appears if another check is unavailable. Front view checks depth only. Tracking gaps can cause a rep to be skipped.</p></section></div>
 <footer>Privacy: Video and pose estimation stay in your browser. This app downloads a pretrained MediaPipe model and its runtime on first use; no paid API or video upload. Results are approximate and not a validated exercise or clinical assessment.</footer>
 </main>
 <script type="module">
@@ -63,6 +63,39 @@ let repSamples=0, missedSamples=0;
 let hipBase=null,form=null,uncertain=0,trials=[],trial=null;
 const median=xs=>xs.length?xs.slice().sort((a,b)=>a-b)[Math.floor(xs.length/2)]:NaN;
 const pct=x=>Number.isFinite(x)?Math.round(1000*x)/10:'';
+// Each metric uses a complete chain on one side. A hidden knee must not
+// invalidate the shoulder-hip-ankle line or require switching the tracked arm.
+let hipRefs=[null,null],depthPasses=0;
+function legMetrics(pts,world,side,ar,diagonal){
+  const [s,,,h,k,a]=SIDES[side];
+  const point=i=>{
+    if(!visible(pts[i]))return null;
+    const p=diagonal?world?.[i]:{x:pts[i].x*ar,y:pts[i].y,z:0};
+    return p&&[p.x,p.y,p.z].every(Number.isFinite)?p:null;
+  };
+  const S=point(s),H=point(h),K=point(k),A=point(a);
+  const bend=H&&K&&A?angle3(H,K,A):NaN;
+  let off=NaN;
+  if(S&&H&&A){
+    const dx=A.x-S.x,dy=A.y-S.y,dz=A.z-S.z,len=Math.hypot(dx,dy,dz);
+    if(len>(diagonal ? .2 : .08)&&Math.abs(dy)<.75*len){
+      const t=((H.x-S.x)*dx+(H.y-S.y)*dy+(H.z-S.z)*dz)/(len*len);
+      off=(H.y-S.y-t*dy)/len;
+    }
+  }
+  const base=hipRefs[side];
+  return {side,bend,off,change:Number.isFinite(base)?off-base:NaN,
+    lifted:!!(K&&A&&pts[k].y-pts[a].y>.04)};
+}
+function collectReferences(legs){
+  for(const leg of legs){
+    if(Number.isFinite(leg.off))lockAcc.hips[leg.side].push(leg.off);
+  }
+}
+function lockReferences(){
+  hipRefs=lockAcc.hips.map(calibrateHip);
+  hipBase=hipRefs[sideAtLock]??hipRefs[1-sideAtLock];
+}
 function calibrateHip(samples){
   if(samples.length<4)return null;
   const center=median(samples);
@@ -95,7 +128,7 @@ function freezeTrial(){
 }
 function startTrial(){
   if(trial)return true;
-  $('trialReport').textContent='';
+  $('trialReport').textContent='';$('lastCheck').textContent='';
   const test=$('testing').checked;
   const label=test?$('variation').value:'';
   const expected=test?Number($('expected').value):'';
@@ -150,7 +183,7 @@ function pickSide(p){
   if(armOk(primary)!==armOk(alt))return armOk(primary)?{pts:primary,idx:sideIdx}:{pts:alt,idx:1-sideIdx};
   return primary.filter(pt=>visible(pt)).length>=alt.filter(pt=>visible(pt)).length?{pts:primary,idx:sideIdx}:{pts:alt,idx:1-sideIdx};
 }
-function updateStats(){$('reps').textContent=total();$('uncertain').textContent=uncertain;$('progress').textContent=trialProgress();$('flagged').textContent=clean+' · '+flagged;$('phase').textContent=phase;$('angle').textContent=angleSmooth==null?'—':Math.round(angleSmooth)+'°';$('csvBtn').disabled=!repHistory.length&&!trials.some(t=>t.started)}
+function updateStats(){$('depthCount').textContent=depthPasses+' passed depth';$('reps').textContent=total();$('uncertain').textContent=uncertain;$('progress').textContent=trialProgress();$('flagged').textContent=clean+' · '+flagged;$('phase').textContent=phase;$('angle').textContent=angleSmooth==null?'—':Math.round(angleSmooth)+'°';$('csvBtn').disabled=!repHistory.length&&!trials.some(t=>t.started)}
 const cl=(v,a,b)=>Math.max(a,Math.min(b,v));
 const HAND=[[15,17,19],[16,18,20]],FOOT=[[27,29,31],[28,30,32]];
 // Keep ground line nearly level and clamped to prevent noisy foot landmarks from tilting across the screen
@@ -208,7 +241,7 @@ function tick(){
     $('progress').textContent=trialProgress();
     if(elapsed(trial)>=trial.seconds*1000){$('stopBtn').onclick();return}
   }
-  if(mode!=='countdown')return;const left=3-(performance.now()-countStart)/1000;if(left<=0){if(issueSince||performance.now()-lastValidPoseAt>LOST_POSE_GRACE){countStart=performance.now()-2900;message('Starting in 1','Waiting for stable tracking.');return}mode='run';running=true;if(trial){trial.started=true;trial.from=performance.now()}clearRep();lastFeedback='';message('','',false);buttons();status('Counting. Go!')}else message('Starting in '+Math.ceil(left),'Hold position. Ground line locked.')}
+  if(mode!=='countdown')return;const left=3-(performance.now()-countStart)/1000;if(left<=0){if(issueSince||performance.now()-lastValidPoseAt>LOST_POSE_GRACE){countStart=performance.now()-2900;message('Starting in 1','Waiting for stable tracking.');return}mode='run';running=true;if(trial){trial.started=true;trial.from=performance.now()}clearRep();lastFeedback='';message('','',false);buttons();status($('view').value!=='front'&&!Number.isFinite(hipBase)?'Counting with limited form checks. Stop and recalibrate for hip tracking.':'Counting. Go!')}else message('Starting in '+Math.ceil(left),$('view').value!=='front'&&!Number.isFinite(hipBase)?'Hip reference pending. Show your shoulder, hip and ankle.':'Hold your starting plank.')}
 function computeArmAngle(pts,wpts,ar,viewMode,activeIdx){
   const q=p=>({x:p.x*ar,y:p.y});
   const angles=[];
@@ -259,19 +292,23 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode){
     if(coverage<.9||extAngle-depthTarget<1)notes.push('depth uncertain');
     else flagsSet.add('shallow depth');
   }
+  const depthResult=extAngle<=depthTarget?'Passed':flagsSet.has('shallow depth')?'Shallow':'Uncertain';
+  if(depthResult==='Passed')depthPasses++;
   const why=[...flagsSet],repNum=total()+1;
   const result=why.length?'Flagged':notes.length?'Uncertain':'Clean';
   if(why.length)flagged++;else if(notes.length)uncertain++;else clean++;
-  lastFeedback='Rep '+repNum+' · '+result+' '+[...why,...notes].join(', ');
+  lastFeedback='Rep '+repNum+' · Depth '+depthResult.toLowerCase()+' · '+result+' '+[...why,...notes].join(', ');
+  $('lastCheck').textContent=lastFeedback;
+  if((hipCoverage<.6||kneeCoverage<.6)&&viewMode!=='front')$('lastCheck').textContent+=Number.isFinite(hipBase)?'. Keep a full leg in view.':'. Recalibrate with shoulder, hip and ankle visible.';
   repHistory.push({
-    rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
+    depthResult,rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
     status:result,flags:why.join('; ')||'None',notes:notes.join('; '),
     minElbowAngle:extAngle.toFixed(2),depthTarget,dropPct:pct(dropRatio),
     baseline:pct(hipBase),hip:pct(form.hips.reduce((a,b)=>!Number.isFinite(a)||Math.abs(b)>Math.abs(a)?b:a,NaN)),
     sustained:Math.round(form.longest),knee:form.knees.length?Math.min(...form.knees).toFixed(1):'',
     visibility:pct(form.visibility.reduce((a,b)=>a+b,0)/form.visibility.length),
     tracking:pct(coverage),hipCoverage:pct(hipCoverage),kneeCoverage:pct(kneeCoverage),
-    duration:Math.round(now-repStart)
+    refs:hipRefs.map(pct),duration:Math.round(now-repStart)
   });
   lastRepAt=now;
 }
@@ -305,9 +342,13 @@ function analyze(pts,wpts,now){
   const hasAnkle=visible(ankle);
   const hasLeg=hasHip&&hasKnee&&hasAnkle;
   const diagLeg=viewMode==='3d'&&[23,24].some(i=>visible(pts[i]))&&[25,26].some(i=>visible(pts[i]))&&[27,28,29,30,31,32].some(i=>visible(pts[i]));
-  const w=(viewMode==='3d'||viewMode==='front')&&wpts&&SIDES[activeIdx].every(i=>wpts[i])?SIDES[activeIdx].map(i=>wpts[i]):null;
-  const ang=(i,j,k)=>w?angle3(w[i],w[j],w[k]):angle(q(s[i]),q(s[j]),q(s[k]));
-  const kneeAngle=hasLeg?ang(3,4,5):NaN;
+  const diagonal=viewMode==='3d';
+  const legs=viewMode==='front'?[]:(diagonal?[0,1]:[activeIdx]).map(i=>legMetrics(pts,wpts,i,ar,diagonal));
+  legs.sort((a,b)=>Number(b.side===sideAtLock)-Number(a.side===sideAtLock));
+  const kneeLeg=legs.find(l=>Number.isFinite(l.bend));
+  const kneeAngle=kneeLeg?.bend??NaN;
+  const hipLeg=legs.find(l=>Number.isFinite(l.change));
+  const hipChange=hipLeg?.change??NaN;
   const refShoulder=shoulder,refWrist=wrist,refHip=hip;
   const diagShoulders=[11,12].filter(i=>visible(pts[i])).map(i=>pts[i].y);
   const diagWrists=[15,16].filter(i=>visible(pts[i])).map(i=>pts[i].y);
@@ -315,20 +356,14 @@ function analyze(pts,wpts,now){
   const diagSpan=diagShoulders.length&&diagWrists.length?avg(diagWrists)-avg(diagShoulders):refWrist.y-refShoulder.y;
   const shoulderToWristY=Math.max(.04,viewMode==='3d'?diagSpan:refWrist.y-refShoulder.y);
   const A=q(refShoulder),B=hasAnkle?q(ankle):(hasHip?q(refHip):null),L=B?Math.hypot(B.x-A.x,B.y-A.y):shoulderToWristY;
-  let hipOff=NaN,flat=false;
+  let flat=false;
   if(viewMode==='front'){
     const hipAboveWrists=!hasHip||refHip.y<refWrist.y+.08;
     const shouldersHighEnough=refWrist.y-refShoulder.y>.05;
     flat=hipAboveWrists&&shouldersHighEnough;
-  }else if(hasLeg&&w){
-    const S=[w[0].x,w[0].y,w[0].z],E=[w[5].x,w[5].y,w[5].z],H=[w[3].x,w[3].y,w[3].z],d=E.map((v,i)=>v-S[i]),L3=Math.hypot(...d);
-    if(L3>.2){flat=Math.abs(d[1])<.75*L3;if(flat){const t=H.reduce((n,v,i)=>n+(v-S[i])*d[i],0)/(L3*L3);hipOff=(H[1]-(S[1]+t*d[1]))/L3}}
-  }else if(B&&L>.08){
-    flat=Math.abs(B.y-A.y)<.75*L;
-    if(flat&&hasHip){const h=q(refHip),t=((h.x-A.x)*(B.x-A.x)+(h.y-A.y)*(B.y-A.y))/(L*L);hipOff=(h.y-(A.y+t*(B.y-A.y)))/L}
+  }else{
+    flat=legs.some(l=>Number.isFinite(l.off))||!!(B&&L>.08&&Math.abs(B.y-A.y)<.75*L);
   }
-  if(!hasLeg||viewMode==='front'||(viewMode==='3d'&&!w))hipOff=NaN;
-  const hipChange=Number.isFinite(hipBase)&&activeIdx===sideAtLock?hipOff-hipBase:NaN;
   const hp=lowest(pts,viewMode==='side'?HAND[activeIdx]:[...HAND[0],...HAND[1]]);
   const fp=viewMode==='front'?(lowest(pts,[...FOOT[0],...FOOT[1]])||hp):viewMode==='3d'?(lowest(pts,FOOT[activeIdx])||lowest(pts,[...FOOT[0],...FOOT[1]])):lowest(pts,FOOT[activeIdx]);
   const lv=hp&&fp?{hx:hp.x,hy:hp.y,fx:fp.x,fy:fp.y}:null;liveC=lv&&!locked?{hp,fp}:null;
@@ -339,22 +374,19 @@ function analyze(pts,wpts,now){
   }
   const fl=locked||lv;
   let clr=NaN;
-  if(viewMode!=='front'&&hasKnee){
+  if(viewMode==='side'&&hasKnee){
     const groundY=fl?flY(fl,knee.x):Number($('floor').value)/100;
     clr=L>.08?(groundY-knee.y)/L:(groundY-knee.y);
   }
-  const possibleKnee=viewMode!=='front'&&hasLeg&&(
-    (Number.isFinite(clr)&&clr<.085)||
-    (Number.isFinite(kneeAngle)&&kneeAngle<162&&(!Number.isFinite(clr)||clr<.14))
-  );
+  // In perspective views the hand and foot need not share an image height.
+  // Only the side view uses a floor line for knee clearance.
+  const possibleKnee=viewMode==='side'&&hasLeg&&(
+    (Number.isFinite(clr)&&clr<.085)||(kneeAngle<162&&(!Number.isFinite(clr)||clr<.14)));
   kneeFrames=!hasLeg?0:possibleKnee?Math.min(5,kneeFrames+1):Math.max(0,kneeFrames-1);
-  kneeFlagActive=viewMode==='3d'?(kneeFrames>=3&&Number.isFinite(kneeAngle)&&kneeAngle<155&&Number.isFinite(clr)&&clr<.075):viewMode!=='front'&&(possibleKnee||kneeFrames>=1);
-  // Raised feet can invalidate the hand-to-foot floor estimate in diagonal view.
-  // Require consecutive observations of the same leg during a rep.
-  const raisedFoot=viewMode==='3d'&&running&&(zig==='down'||zig==='return')&&
-    w&&visible(hip)&&hasKnee&&visible(ankle)&&kneeAngle<155&&knee.y-ankle.y>.04;
+  kneeFlagActive=viewMode==='side'&&(possibleKnee||kneeFrames>=1);
+  const raisedFoot=diagonal&&inAttempt&&kneeAngle<155&&kneeLeg?.lifted;
   if(!raisedFoot)kneeEvidence=null;
-  const likelySupported=raisedFoot&&sustainedKneeSupport(activeIdx,now);
+  const likelySupported=raisedFoot&&sustainedKneeSupport(kneeLeg.side,now);
   if(likelySupported&&!kneeFlagActive){
     $('kneeStatus').textContent='possible knee support';
     $('kneeStatus').style.color='#ffb786';
@@ -362,8 +394,8 @@ function analyze(pts,wpts,now){
     $('kneeStatus').textContent='not checked (front)';
     $('kneeStatus').style.color='#a9bdd0';
   }else{
-    $('kneeStatus').textContent=kneeFlagActive?'ON GROUND (flagging)':(Number.isFinite(clr)&&clr<.085)?'near floor':hasLeg?'clear':'not tracked';
-    $('kneeStatus').style.color=kneeFlagActive?'#ffb786':'#95ffca';
+    $('kneeStatus').textContent=kneeFlagActive?'ON GROUND (flagging)':(Number.isFinite(clr)&&clr<.085)?'near floor':kneeLeg?'tracked':'show hip, knee and ankle';
+    $('kneeStatus').style.color=(kneeFlagActive||!kneeLeg)?'#ffb786':'#95ffca';
   }
   if(['run','countdown'].includes(mode)){
     if(sceneMoved(pts,now)){pauseCounting('Camera or background moved substantially.');return}
@@ -374,6 +406,10 @@ function analyze(pts,wpts,now){
     if(issue){if(inAttempt){missedSamples++;form.direction=0;}kneeEvidence=null;guardIssue(issue,why,now,grace);return}
     if(issueSince&&running)status('Counting resumed.');
     resetIssues();lastValidPoseAt=now;
+  }
+  if(mode==='countdown'&&lockAcc&&angleSmooth>=topRef-15&&shoulderToWristY>=topShoulderSpan*.85){
+    collectReferences(legs);
+    lockReferences();
   }
   if(mode==='setup'){
     stableSince=lastOk&&now-lastOk>350?0:stableSince;
@@ -387,13 +423,13 @@ function analyze(pts,wpts,now){
     else{
       lastOk=now;
       if(!stableSince){stableSince=now;lockAcc={hx:0,hy:0,fx:0,fy:0,span:0,n:0,hips:[[],[]]}}
-      if(Number.isFinite(hipOff))lockAcc.hips[activeIdx].push(hipOff);
+      collectReferences(legs);
       const fPt=fp||hp;
       lockAcc.hx+=hp.x;lockAcc.hy+=hp.y;lockAcc.fx+=fPt.x;lockAcc.fy+=fPt.y;lockAcc.span+=shoulderToWristY;lockAcc.n++;
       if(now-stableSince>450){
         const a=lockAcc,n=a.n;
         locked={hx:a.hx/n,hy:a.hy/n,fx:a.fx/n,fy:a.fy/n};
-        sideAtLock=activeIdx;hipBase=calibrateHip(a.hips[activeIdx]);
+        sideAtLock=activeIdx;lockReferences();
         handRef=[15,16].filter(i=>visible(pts[i])).map(i=>({i,x:pts[i].x,y:pts[i].y}));
         if(!handRef.length){stableSince=0;locked=null;return}
         topRef=cl(angleSmooth,viewMode==='3d'?110:135,178);
@@ -407,7 +443,11 @@ function analyze(pts,wpts,now){
   }
   lastGoodAt=now;
   if(running){
-    const sample=()=>observeForm(form,now,hipChange,kneeAngle,Math.min(shoulder.visibility,elbow.visibility,wrist.visibility));
+    const sample=()=>{
+      if(form.side!==hipLeg?.side)form.direction=0;
+      form.side=hipLeg?.side;
+      observeForm(form,now,hipChange,kneeAngle,Math.min(shoulder.visibility,elbow.visibility,wrist.visibility));
+    };
     if(inAttempt&&zig)sample();
     const a=angleSmooth,top=Math.max(125,topRef-22);
     const currentSpan=Math.max(.02,refWrist.y-refShoulder.y);
@@ -478,28 +518,36 @@ function analyze(pts,wpts,now){
 }
 function render(){ctx.fillStyle='#101b2a';ctx.fillRect(0,0,W,H);if(video.readyState>=2){ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,W,H);ctx.restore();ctx.fillStyle='#07152235';ctx.fillRect(0,0,W,H)}else{ctx.fillStyle='#c4d5e8';ctx.font='22px system-ui';ctx.textAlign='center';ctx.fillText('Enable camera to see yourself',W/2,H/2)}
   if(tracking.length&&$('skeleton').checked){const pts=tracking[0];ctx.lineWidth=3;ctx.strokeStyle='#6df9bd';for(const c of PoseLandmarker.POSE_CONNECTIONS){const a=pts[c.start],b=pts[c.end];if(visible(a)&&visible(b)){ctx.beginPath();ctx.moveTo((1-a.x)*W,a.y*H);ctx.lineTo((1-b.x)*W,b.y*H);ctx.stroke()}}for(const i of [11,12,13,14,15,16,19,20,23,24,25,26,27,28,31,32]){const p=pts[i];if(visible(p)){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,6,0,Math.PI*2);ctx.fillStyle=[25,26].includes(i)?'#ffbb82':'#89f5fb';ctx.fill()}}}
-  if(locked){const yAt=x=>flY(locked,x);ctx.save();ctx.strokeStyle='#5ee7ff';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(W,yAt(0)*H);ctx.lineTo(0,yAt(1)*H);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#5ee7ff';for(const [x,y] of [[locked.hx,locked.hy],[locked.fx,locked.fy]]){ctx.beginPath();ctx.arc((1-x)*W,y*H,7,0,7);ctx.fill()}ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('GROUND (locked)',12,Math.max(22,Math.min(yAt(0),yAt(1))*H-12));ctx.restore()}
+  if($('view').value==='3d'){
+    const anchors=locked?[[locked.hx,locked.hy],[locked.fx,locked.fy]]:liveC?[[liveC.hp.x,liveC.hp.y],[liveC.fp.x,liveC.fp.y]]:[];
+    ctx.save();ctx.strokeStyle=locked?'#5ee7ff':'#ffdf78';ctx.lineWidth=4;
+    for(const [x,y] of anchors){
+      const cx=(1-x)*W,cy=y*H;
+      ctx.beginPath();ctx.moveTo(cx-19,cy);ctx.lineTo(cx+19,cy);ctx.stroke();
+    }
+    ctx.restore();
+  }else if(locked){const yAt=x=>flY(locked,x);ctx.save();ctx.strokeStyle='#5ee7ff';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(W,yAt(0)*H);ctx.lineTo(0,yAt(1)*H);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#5ee7ff';for(const [x,y] of [[locked.hx,locked.hy],[locked.fx,locked.fy]]){ctx.beginPath();ctx.arc((1-x)*W,y*H,7,0,7);ctx.fill()}ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('GROUND (locked)',12,Math.max(22,Math.min(yAt(0),yAt(1))*H-12));ctx.restore()}
   else{const y=Number($('floor').value)/100*H;ctx.save();ctx.strokeStyle='#ffdf78';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#ffdf78';ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('FLOOR (slider fallback)',12,Math.max(22,y-12));if(liveC)for(const p of [liveC.hp,liveC.fp]){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,6,0,7);ctx.fill()}ctx.restore()}
 }
 function loop(now){if(['run','countdown'].includes(mode)&&poseLastAt&&now-poseLastAt>LOST_POSE_GRACE)guardIssue('lost','Camera frames or pose tracking stopped.',now,LOST_POSE_GRACE);tick();if(ready&&video.readyState>=2&&video.currentTime!==lastFrame&&now-lastInfer>=frameInterval){try{const start=performance.now(),result=landmarker.detectForVideo(video,start);tracking=(result.landmarks||[]).map(l=>smoothLm(l,'i',start));worldT=(result.worldLandmarks||[]).map((l,i)=>smoothLm(l,'w',start,tracking[i]||[]));lastInfer=performance.now();lastFrame=video.currentTime;fpsFrames++;if(!fpsStart)fpsStart=lastInfer;if(lastInfer-fpsStart>1100){fps=fpsFrames*1000/(lastInfer-fpsStart);fpsFrames=0;fpsStart=lastInfer}$('fps').textContent=fps.toFixed(1);analyze(tracking[0]||null,worldT[0]||null,lastInfer);poseLastAt=lastInfer}catch(e){status('Pose inference failed: '+e.message)}}render();requestAnimationFrame(loop)}
-$('cameraBtn').onclick=async()=>{const b=$('cameraBtn');b.disabled=true;status('Opening camera and loading pose model…');try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera requires an HTTPS website.');const smooth=$('mode').value==='smooth';frameInterval=smooth?50:20;stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:360},frameRate:{ideal:smooth?24:30},facingMode:'user'},audio:false});video.srcObject=stream;await video.play();const vision=await FilesetResolver.forVisionTasks(WASM);delegate=$('processor').value;try{landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:MODEL[$('mode').value],delegate},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.45,minTrackingConfidence:.45})}catch(err){if(delegate!=='GPU')throw err;delegate='CPU';status('GPU initialization failed; using CPU.');landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:MODEL[$('mode').value],delegate},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.45,minTrackingConfidence:.45})}ready=true;buttons();message('Camera ready','Check that your full body is visible and align the yellow line with the floor.');status('Camera and pose model ready.')}catch(e){b.disabled=false;status('Setup failed: '+e.message);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}}};
-$('startBtn').onclick=()=>{if(!ready||!startTrial())return;hipBase=null;mode='setup';running=false;locked=null;stableSince=0;sceneRef=null;handRef=[];supportBadAt=0;resetIssues();lastValidPoseAt=0;lastOk=0;clearRep();phase='SETUP';wentDown=false;zig=null;repFlags=new Set();lastFeedback='';angleSmooth=null;kneeFrames=0;diagArm=null;diagDrop=0;topShoulderSpan=0;shoulderDropMax=0;message('Get in push-up position','Arms and legs straight, knees off the floor to lock the ground.');buttons();status('Waiting for initial plank lock…')};
+$('cameraBtn').onclick=async()=>{const b=$('cameraBtn');b.disabled=true;status('Opening camera and loading pose model…');try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera requires an HTTPS website.');const smooth=$('mode').value==='smooth';frameInterval=smooth?50:20;stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:360},frameRate:{ideal:smooth?24:30},facingMode:'user'},audio:false});video.srcObject=stream;await video.play();const vision=await FilesetResolver.forVisionTasks(WASM);delegate=$('processor').value;try{landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:MODEL[$('mode').value],delegate},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.45,minTrackingConfidence:.45})}catch(err){if(delegate!=='GPU')throw err;delegate='CPU';status('GPU initialization failed; using CPU.');landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:MODEL[$('mode').value],delegate},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.45,minTrackingConfidence:.45})}ready=true;buttons();message('Camera ready','Check that your full body is visible and keep your hands and feet inside the frame.');status('Camera and pose model ready.')}catch(e){b.disabled=false;status('Setup failed: '+e.message);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}}};
+$('startBtn').onclick=()=>{if(!ready||!startTrial())return;hipBase=null;hipRefs=[null,null];mode='setup';running=false;locked=null;stableSince=0;sceneRef=null;handRef=[];supportBadAt=0;resetIssues();lastValidPoseAt=0;lastOk=0;clearRep();phase='SETUP';wentDown=false;zig=null;repFlags=new Set();lastFeedback='';angleSmooth=null;kneeFrames=0;diagArm=null;diagDrop=0;topShoulderSpan=0;shoulderDropMax=0;message('Get in push-up position','Arms and legs straight, knees off the floor to lock the ground.');buttons();status('Waiting for initial plank lock…')};
 $('stopBtn').onclick=()=>{stopTrial();clearRep();mode='idle';running=false;locked=null;phase='READY';buttons();updateStats();message('Session stopped',($('trialReport').textContent||'')+' · '+`${clean} clean · ${flagged} flagged · ${uncertain} uncertain overall${trials.length?' — click Download CSV to save your set.':''}`);status('Stopped. Your counts remain visible.')};
 $('testing').onchange=$('variation').onchange=configureTest;
 $('resetBtn').onclick=()=>{if(trial||trials.length&&!confirm('Clear all recorded trials and counts? Download the CSV first if you need it.'))return;
-  trials=[];uncertain=0;$('trialReport').textContent='';clean=0;flagged=0;repHistory=[];phase='READY';wentDown=false;kneeFlagDuringRep=false;repFlags=new Set();downFrames=upFrames=0;zig=null;lastRepAt=0;lastFeedback='';updateStats();status('Counts and CSV log reset.')};
+  trials=[];uncertain=0;depthPasses=0;$('trialReport').textContent='';$('lastCheck').textContent='';clean=0;flagged=0;repHistory=[];phase='READY';wentDown=false;kneeFlagDuringRep=false;repFlags=new Set();downFrames=upFrames=0;zig=null;lastRepAt=0;lastFeedback='';updateStats();status('Counts and CSV log reset.')};
 function exportCSV(){
   const headers=['Rep','Time','View','Result','Flags','Min Elbow Angle (deg)','Depth Target (deg)','Shoulder Drop (%)',
     'Trial ID','Variation','Expected Reps','Trial Count','Trial Seconds','Trial Start UTC','Skipped Attempts',
     'Hip Baseline (%)','Peak Hip Change (%)','Sustained Hip Deviation (ms)','Min Knee Angle (deg)',
-    'Mean Arm Visibility (%)','Tracking Coverage (%)','Hip Coverage (%)','Knee Coverage (%)','Assessment Notes','Rep Duration (ms)'];
+    'Mean Arm Visibility (%)','Tracking Coverage (%)','Hip Coverage (%)','Knee Coverage (%)','Assessment Notes','Rep Duration (ms)','Depth Result','Left Hip Reference (%)','Right Hip Reference (%)'];
   const rows=[headers];
   for(const t of trials){
     if(!t.started)continue;
     const records=repHistory.filter(r=>r.trial===t.id);
     const meta=[t.id,t.label,t.expected,records.length,(elapsed(t)/1000).toFixed(1),t.time,t.skipped];
     for(const r of records)rows.push([r.rep,r.time,r.view,r.status,r.flags,r.minElbowAngle,r.depthTarget,r.dropPct,...meta,
-      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration]);
+      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs]);
     if(!records.length)rows.push(['','',t.view,'No reps','','','','',...meta]);
   }
   rows.push(['Summary','','','Clean: '+clean,'Flagged: '+flagged,'Total: '+total(),'Uncertain: '+uncertain]);
@@ -518,7 +566,12 @@ $('csvBtn').onclick=()=>{
   URL.revokeObjectURL(url);
   status(`Downloaded ${repHistory.length} reps to CSV.`);
 };
-$('view').onchange=()=>{diagArm=null;diagDrop=0;angleSmooth=null;if(['run','countdown'].includes(mode))pauseCounting('Camera view changed.');else if(mode==='setup'){stableSince=0;lastOk=0;} };
+function viewHelp(){
+  $('floorTools').hidden=$('view').value==='3d';
+  $('anchorHelp').hidden=!$('floorTools').hidden;
+}
+viewHelp();
+$('view').onchange=()=>{viewHelp();diagArm=null;diagDrop=0;angleSmooth=null;if(['run','countdown'].includes(mode))pauseCounting('Camera view changed.');else if(mode==='setup'){stableSince=0;lastOk=0;} };
 $('floor').oninput=()=>{$('floorValue').textContent=$('floor').value+'%'};$('depth').oninput=()=>{$('depthValue').textContent=$('depth').value+'°'};
 $('fullscreen').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('main').requestFullscreen()}catch(e){status('Full-screen unavailable: '+e.message)}};
 document.addEventListener('fullscreenchange',()=>{$('fullscreen').textContent=document.fullscreenElement?'⛶ Exit Full Screen':'⛶ Full Screen'});
