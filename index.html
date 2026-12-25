@@ -271,7 +271,9 @@ function analyze(pts,wpts,now){
         if(bodyFlag)repFlags.add(hipOff>0?'hips sagging':'hips piked');
         const meaningful=diagPeakDrop>=.24||(peak-ext>=25&&diagPeakDrop>=.10);
         if(meaningful&&(diagPeakDrop-diagDrop>=.08||a-ext>=12)){zig='return';phase='UP';}
-        topHold=atTop?topHold+1:0;
+        // Shallow descents can still be inside the top band. Wait for recovery.
+        const recovered=diagDrop<=diagPeakDrop*.55 && (a>=peak-16||diagDrop<.075);
+        topHold=atTop&&recovered?topHold+1:0;
         if(topHold>=2){
           if(meaningful&&zig==='return'&&now-repStart>=200)recordRep(ext,peak,diagPeakDrop,repFlags,now,viewMode);
           clearRep();zig='up';peak=a;phase='UP';
@@ -345,3 +347,4 @@ $('fullscreen').onclick=async()=>{try{if(document.fullscreenElement)await docume
 document.addEventListener('fullscreenchange',()=>{$('fullscreen').textContent=document.fullscreenElement?'⛶ Exit Full Screen':'⛶ Full Screen'});
 window.addEventListener('pagehide',()=>stream?.getTracks().forEach(t=>t.stop()));$('mode').value=/iPad|iPhone|iPod|Macintosh.*Mobile/i.test(navigator.userAgent)?'smooth':'standard';updateStats();requestAnimationFrame(loop);
 </script></body></html>
+
