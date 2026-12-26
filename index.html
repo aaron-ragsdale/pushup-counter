@@ -387,13 +387,36 @@ function computeArmAngle(pts,wpts,ar,viewMode,activeIdx){
 }
 // Wrist motion or a change in the visible wrists can shrink the apparent
 // span as the user stands up. Require elbow flexion or actual shoulder travel.
-function lacksRepMotion(range,travel){
+function lacksRepMotion(range,travel,handsMoved=false){
+  if(handsMoved&&range<18&&travel<.16)return true;
   return range<18&&(!Number.isFinite(travel)||travel<.06);
+}
+// Provisional perspective cues. Never use the intended variation as evidence.
+// Evaluate one leg at a time so a side change cannot manufacture a bend.
+function kneeCue(count,samples,minAngle,raised,separation,travel,shoulderTravel){
+  if(count<8||count<.75*samples||!Number.isFinite(minAngle))return '';
+  if(raised>=.85&&separation>=.06&&minAngle<155)return 'sustained foot elevation';
+  if(raised<=.3&&Math.abs(separation)<=.04&&minAngle<150&&travel<=.06&&shoulderTravel>=.35)
+    return 'limited knee travel with bent leg';
+  return '';
+}
+function repKneeCue(legs,shoulderTravel){
+  let cue='';
+  for(const leg of legs){
+    if(!leg.length)continue;
+    const ys=leg.map(p=>p.y);
+    const result=kneeCue(leg.length,repSamples,Math.min(...leg.map(p=>p.bend)),
+      leg.filter(p=>p.lifted).length/leg.length,median(leg.map(p=>p.separation)),
+      Math.max(...ys)-Math.min(...ys),shoulderTravel);
+    if(result==='sustained foot elevation')return result;
+    if(result)cue=result;
+  }
+  return cue;
 }
 function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode,partial=false){
   if(now-lastRepAt<300)return;
   const elbowRange=Math.max(peakAngle,attempt?.maxAngle||0)-extAngle;
-  if(viewMode==='3d'&&lacksRepMotion(elbowRange,attempt?.anchor?attempt.max:NaN)){
+  if(viewMode==='3d'&&lacksRepMotion(elbowRange,attempt?.anchor?attempt.max:NaN,attempt?.handsMoved)){
     logSkip('Insufficient elbow and shoulder motion',now,elbowRange);
     return;
   }
@@ -411,6 +434,12 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode,partial=fa
   const depthTarget=Number($('depth').value);
   const hipCoverage=form.hips.length/repSamples,kneeCoverage=form.knees.length/repSamples;
   const notes=limited?['shoulder-assisted count, form unavailable']:[];
+  const cue=!limited&&viewMode==='3d'?repKneeCue(form.legs,attempt?.max):'';
+  if(cue==='sustained foot elevation')flagsSet.add('possible knee support');
+  // Feet on the floor can also occur in a full push-up. Keep ambiguous
+  // evidence separate from confirmed faults while collecting controls.
+  if(cue==='limited knee travel with bent leg'&&!flagsSet.has('possible knee support'))
+    notes.push('knee support uncertain');
   if(!limited&&viewMode!=='front'){
     if(hipCoverage<.6)notes.push('insufficient hip tracking');
     else if(form.flag)flagsSet.add(form.flag);
@@ -439,7 +468,7 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode,partial=fa
   $('lastCheck').textContent=lastFeedback;
   if((hipCoverage<.6||kneeCoverage<.6)&&viewMode!=='front')$('lastCheck').textContent+=Number.isFinite(hipBase)?'. Keep a full leg in view.':'. Recalibrate with shoulder, hip and ankle visible.';
   repHistory.push({
-    legs:form.legs.flatMap(legSummary),range,method:limited?'Shoulder assisted':'Standard',details:evidence(),depthResult,rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
+    cue,legs:form.legs.flatMap(legSummary),range,method:limited?'Shoulder assisted':'Standard',details:evidence(),depthResult,rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
     status:result,flags:why.join('; ')||'None',notes:notes.join('; '),
     minElbowAngle:extAngle.toFixed(2),depthTarget,dropPct:pct(dropRatio),
     baseline:pct(hipBase),hip:pct(form.hips.reduce((a,b)=>!Number.isFinite(a)||Math.abs(b)>Math.abs(a)?b:a,NaN)),
@@ -553,7 +582,7 @@ function analyze(pts,wpts,now){
     let issue='',why='',grace=LOST_POSE_GRACE;
     if(handState==='moved'){issue='hand';why='Hands moved significantly from starting position.';grace=LARGE_MOVE_GRACE}
     else if(handState==='unknown'){issue='lost';why='Hand landmarks temporarily unavailable.'}
-    if(issue){if(inAttempt){miss(why);form.direction=0;}kneeEvidence=null;guardIssue(issue,why,now,grace);return}
+    if(issue){if(inAttempt&&attempt){if(handState==="moved")attempt.handsMoved=true;miss(why);form.direction=0;}kneeEvidence=null;guardIssue(issue,why,now,grace);return}
     if(issueSince&&running)status('Counting resumed.');
     resetIssues();lastValidPoseAt=now;
   }
@@ -597,7 +626,7 @@ function analyze(pts,wpts,now){
       for(const leg of legs){
         if(!Number.isFinite(leg.bend))continue;
         const y=pts[25+leg.side].y;
-        form.legs[leg.side].push({y,separation:y-pts[27+leg.side].y,lifted:leg.lifted});
+        form.legs[leg.side].push({y,bend:leg.bend,separation:y-pts[27+leg.side].y,lifted:leg.lifted});
       }
       if(form.side!==hipLeg?.side)form.direction=0;
       form.side=hipLeg?.side;
@@ -826,14 +855,14 @@ function exportCSV(){
     'Trial ID','Variation','Expected Reps','Trial Count','Trial Seconds','Trial Start UTC','Skipped Attempts',
     'Hip Baseline (%)','Peak Hip Change (%)','Sustained Hip Deviation (ms)','Min Knee Angle (deg)',
     'Mean Arm Visibility (%)','Tracking Coverage (%)','Hip Coverage (%)','Knee Coverage (%)','Assessment Notes','Rep Duration (ms)','Depth Result','Left Hip Reference (%)','Right Hip Reference (%)','Count Method','Longest Arm Gap (ms)','Samples','Missed Samples','Tracking Issue','Peak Shoulder Travel (%)','Recent FPS','Max Elbow Angle (deg)','Calibrated Top (deg)','Return Angle (deg)','Extension Travel (deg)','Return Height (%)','Extension Result','Elbow Range (deg)',
-    ...['Left','Right'].flatMap(side=>['Median Knee Minus Ankle Y (% frame)','Knee Y Travel (% frame)','Raised Foot Samples (%)','Leg Samples'].map(name=>side+' '+name))];
+    ...['Left','Right'].flatMap(side=>['Median Knee Minus Ankle Y (% frame)','Knee Y Travel (% frame)','Raised Foot Samples (%)','Leg Samples'].map(name=>side+' '+name)),'Knee Evidence'];
   const rows=[headers];
   for(const t of trials){
     if(!t.started)continue;
     const records=repHistory.filter(r=>r.trial===t.id);
     const meta=[t.id,t.label,t.expected,records.length,(elapsed(t)/1000).toFixed(1),t.time,t.skipped];
     for(const r of records)rows.push([r.rep,r.time,r.view,r.status,r.flags,r.minElbowAngle,r.depthTarget,r.dropPct,...meta,
-      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs,r.method,...r.details,...r.range,...r.legs]);
+      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs,r.method,...r.details,...r.range,...r.legs,r.cue]);
     for(const event of t.events){
       const row=['',event.time,t.view,'Skipped','','','','',...meta];
       row[20]=event.coverage;row[23]=event.reason;row[24]=event.duration;
