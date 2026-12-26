@@ -21,6 +21,9 @@
 <option data-reps="5">Hips elevated</option>
 <option data-reps="10">Fast push-ups</option>
 <option data-reps="5">Slow push-ups</option>
+<option data-reps="5">Bottom-half push-ups</option>
+<option data-reps="5">Mid-range push-ups</option>
+<option data-reps="0">Repositioning without a rep</option>
 <option data-reps="0">Stationary plank</option>
 </select></label>
 <label>Expected reps <input type="number" id="expected" min="1" max="999" step="1" value="10" required></label>
@@ -55,7 +58,7 @@ let topShoulderSpan=0,shoulderDropMax=0,repHistory=[],diagArm=null,diagPeakDrop=
 function status(s){$('status').textContent=s}function message(title,body,show=true){$('messageTitle').textContent=title;$('messageText').textContent=body;$('overlay').classList.toggle('hidden',!show)}
 function buttons(){
   for(const id of ['testing','variation','view','depth','resetBtn'])$(id).disabled=!!trial;
-  $('expected').disabled=!!trial||$('variation').value==='Stationary plank';
+  $('expected').disabled=!!trial||zeroTrial();
   $('startBtn').disabled=!ready||!['idle','paused'].includes(mode);$('startBtn').textContent=mode==='paused'?'Recalibrate & resume':'Start counting';$('stopBtn').disabled=mode==='idle';$('cameraBtn').disabled=ready||openingCamera;
   $('resetCamera').disabled=openingCamera;
   for(const id of ['cameraSource','mode','processor'])$(id).disabled=openingCamera;
@@ -156,13 +159,20 @@ function stopTrial(){
   trial=null;
   $('progress').textContent='';
 }
+function zeroTrial(){return ['Stationary plank','Repositioning without a rep'].includes($('variation').value)}
 function configureTest(){
-  const test=$('testing').checked,plank=$('variation').value==='Stationary plank';
+  const test=$('testing').checked,plank=zeroTrial();
   $('trialFields').hidden=!test;
   $('expected').min=plank?'0':'1';
   $('expected').value=$('variation').selectedOptions[0].dataset.reps;
   $('guidance').textContent=plank?'Hold still for 15 seconds after Go. The timer stops automatically.':
     'Start in a straight plank. After Go, perform the planned set and press Stop. Choose the next variation without resetting.';
+  const tips={
+    'Bottom-half push-ups':'After Go, lower fully and come up partway. Repeat without straightening your arms. Hold the final partial return briefly before Stop.',
+    'Mid-range push-ups':'After Go, move between two bent-arm positions. Pause at the upper position before Stop.',
+    'Repositioning without a rep':'After Go, shift your position without doing a push-up. Press Stop when finished. The expected count is zero.'
+  };
+  if(tips[$('variation').value])$('guidance').textContent=tips[$('variation').value];
   buttons();
 }
 
@@ -201,8 +211,57 @@ function logSkip(reason,now){
   lastFeedback='Tracking interruption · '+reason;
   $('lastCheck').textContent=lastFeedback;
 }
+// Track the return after the bottom separately from the initial straight plank.
+// A partial return is provisional until a new descent or an explicit Stop.
+function followReturn(angle,drop,now){
+  const a=attempt;
+  a.maxAngle=Math.max(a.maxAngle,angle);
+  if(angle<a.bottom){
+    a.bottom=angle;a.lowAt=now;a.high=angle;a.returnDrop=drop;a.highAt=now;
+  }
+  if(angle>=a.high){
+    a.high=angle;a.highAt=now;a.returnDrop=drop;
+  }else if(angle>=a.high-4)a.returnDrop=Math.min(a.returnDrop,drop);
+}
+function partialReady(){
+  const a=attempt;
+  return !!a&&zig==='return'&&a.highAt-repStart>=350&&a.highAt-a.lowAt>=100&&
+    a.high-a.bottom>=22&&shoulderDropMax-a.returnDrop>=.10&&
+    topRef-a.high>=22&&a.returnDrop>=.16&&
+    a.maxGap<=MAX_REP_GAP_MS&&missedSamples<=repSamples*.2&&!issueSince;
+}
+function turningDown(angle,drop,now){
+  if(!partialReady())return false;
+  const falling=attempt.high-angle>=12&&drop-attempt.returnDrop>=.055;
+  attempt.falling=falling?attempt.falling+1:0;
+  return attempt.falling>=2&&now-attempt.highAt>=90;
+}
+function finishPartial(view){
+  recordRep(ext,peak,shoulderDropMax,repFlags,attempt.highAt,view,true);
+}
+function armNextDescent(angle,drop,now,pts,sample){
+  const startAngle=attempt.high;
+  clearRep();zig='down';peak=startAngle;ext=angle;phase='DOWN';
+  shoulderDropMax=diagPeakDrop=drop;
+  beginAttempt(now,pts);sample();followReturn(angle,drop,now);
+}
+function isRepositioning(pts,now){
+  // Ignore vertical wrist jitter. Require a sustained sideways shift of both
+  // the supporting wrist and its shoulder relative to the calibrated pose.
+  const ar=video.videoWidth/video.videoHeight||16/9;
+  const shifts=handRef.filter(r=>visible(pts[r.i])&&visible(pts[r.i-4])&&Number.isFinite(r.sx));
+  const moved=shifts.length&&shifts.every(r=>{
+    const hand=(pts[r.i].x-r.x)*ar,arm=(pts[r.i-4].x-r.sx)*ar;
+    const threshold=Math.max(.09,.12*lockSpan);
+    return Math.abs(hand)>threshold&&Math.abs(arm)>threshold&&arm*hand>0;
+  });
+  if(!moved){shiftSince=0;return false}
+  if(!shiftSince)shiftSince=now;
+  return now-shiftSince>=300;
+}
+let shiftSince=0;
 function beginAttempt(now,pts){
-  attempt={anchor:topAnchor,last:now,max:0,drop:0,deep:0,maxGap:0,reasons:new Set(),
+  attempt={maxAngle:peak,bottom:Infinity,high:0,falling:0,anchor:topAnchor,last:now,max:0,drop:0,deep:0,maxGap:0,reasons:new Set(),
     continuous:!!topAnchor&&now-topAnchor.time<=MAX_REP_GAP_MS};
   followShoulder(pts,now);
   form=newForm();
@@ -314,7 +373,7 @@ function computeArmAngle(pts,wpts,ar,viewMode,activeIdx){
   }
   return angles.sort((x,y)=>y.vis-x.vis)[0].a;
 }
-function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode){
+function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode,partial=false){
   if(now-lastRepAt<300)return;
   const coverage=1-missedSamples/Math.max(1,repSamples);
   const limited=coverage<MIN_REP_COVERAGE||attempt?.maxGap>MAX_REP_GAP_MS;
@@ -341,14 +400,24 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode){
   }
   const depthResult=limited?'Uncertain':extAngle<=depthTarget?'Passed':flagsSet.has('shallow depth')?'Shallow':'Uncertain';
   if(depthResult==='Passed')depthPasses++;
+  const endAngle=attempt?.high||peakAngle;
+  const deficit=topRef-endAngle;
+  const endDrop=attempt?.returnDrop??0;
+  const incomplete=partial||(deficit>=22&&endDrop>=.16);
+  const extension=limited?'Uncertain':incomplete?'Incomplete':deficit>=22?'Uncertain':'Passed';
+  if(extension==='Incomplete')flagsSet.add('incomplete extension');
+  if(extension==='Uncertain'&&!limited)notes.push('extension uncertain');
+  const maxAngle=Math.max(peakAngle,attempt?.maxAngle||0);
+  const range=[maxAngle.toFixed(2),topRef.toFixed(2),
+    endAngle.toFixed(2),Math.max(0,endAngle-extAngle).toFixed(2),pct(1-endDrop),extension,Math.max(0,maxAngle-extAngle).toFixed(2)];
   const why=[...flagsSet],repNum=total()+1;
   const result=why.length?'Flagged':notes.length?'Uncertain':'Clean';
   if(why.length)flagged++;else if(notes.length)uncertain++;else clean++;
-  lastFeedback='Rep '+repNum+' · Depth '+depthResult.toLowerCase()+' · '+result+' '+[...why,...notes].join(', ');
+  lastFeedback='Rep '+repNum+' · Depth '+depthResult.toLowerCase()+' · Extension '+extension.toLowerCase()+' · '+result+' '+[...why,...notes].join(', ');
   $('lastCheck').textContent=lastFeedback;
   if((hipCoverage<.6||kneeCoverage<.6)&&viewMode!=='front')$('lastCheck').textContent+=Number.isFinite(hipBase)?'. Keep a full leg in view.':'. Recalibrate with shoulder, hip and ankle visible.';
   repHistory.push({
-    method:limited?'Shoulder assisted':'Standard',details:evidence(),depthResult,rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
+    range,method:limited?'Shoulder assisted':'Standard',details:evidence(),depthResult,rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
     status:result,flags:why.join('; ')||'None',notes:notes.join('; '),
     minElbowAngle:extAngle.toFixed(2),depthTarget,dropPct:pct(dropRatio),
     baseline:pct(hipBase),hip:pct(form.hips.reduce((a,b)=>!Number.isFinite(a)||Math.abs(b)>Math.abs(a)?b:a,NaN)),
@@ -364,6 +433,7 @@ function analyze(pts,wpts,now){
   const inAttempt=running&&(zig==='down'||zig==='return');
   if(inAttempt){repSamples++;followShoulder(pts,now);attempt.maxGap=Math.max(attempt.maxGap,Math.round(now-lastGoodAt))}
   const lost=(m,reason='Pose missing')=>{
+    shiftSince=0;
     if(inAttempt)miss(reason,reason.startsWith('Arm unavailable')&&supportState(pts)!=='moved'&&!sceneMoved(pts,now));
     kneeEvidence=null;kneeFrames=topHold=0;kneeFlagActive=false;
     $('angle').textContent='—';
@@ -453,6 +523,10 @@ function analyze(pts,wpts,now){
   }
   if(['run','countdown'].includes(mode)){
     if(sceneMoved(pts,now)){pauseCounting('Camera or background moved substantially.');return}
+    if(isRepositioning(pts,now)){
+      if(inAttempt)logSkip('Repositioning detected',now);
+      pauseCounting('Position changed.');return;
+    }
     const handState=supportState(pts);
     let issue='',why='',grace=LOST_POSE_GRACE;
     if(handState==='moved'){issue='hand';why='Hands moved significantly from starting position.';grace=LARGE_MOVE_GRACE}
@@ -484,13 +558,13 @@ function analyze(pts,wpts,now){
         const a=lockAcc,n=a.n;
         locked={hx:a.hx/n,hy:a.hy/n,fx:a.fx/n,fy:a.fy/n};
         sideAtLock=activeIdx;lockReferences();
-        handRef=[15,16].filter(i=>visible(pts[i])).map(i=>({i,x:pts[i].x,y:pts[i].y}));
+        handRef=[15,16].filter(i=>visible(pts[i])).map(i=>({i,x:pts[i].x,y:pts[i].y,sx:visible(pts[i-4])?pts[i-4].x:null}));
         if(!handRef.length){stableSince=0;locked=null;return}
         topRef=cl(angleSmooth,viewMode==='3d'?110:135,178);
         diagDrop=0;
         topShoulderSpan=Math.max(.05,a.span/n);
         lockSpan=Math.max(L||.4,topShoulderSpan);
-        lockScene(pts);supportBadAt=0;resetIssues();lastValidPoseAt=now;lastGoodAt=now;
+        lockScene(pts);shiftSince=0;supportBadAt=0;resetIssues();lastValidPoseAt=now;lastGoodAt=now;
         mode='countdown';countStart=performance.now();status('Ground locked. Countdown started…');
       }else message('Hold still…','Locking ground baseline.');
     }
@@ -509,6 +583,11 @@ function analyze(pts,wpts,now){
     if(viewMode==='3d'){
       const d=cl(1-shoulderToWristY/Math.max(.05,topShoulderSpan),0,1);
       diagDrop=.45*diagDrop+.55*d;
+      if(inAttempt&&zig&&turningDown(a,diagDrop,now)){
+        finishPartial(viewMode);
+        armNextDescent(a,diagDrop,now,pts,sample);
+      }
+      if(attempt)followReturn(a,diagDrop,now);
       const topAngle=topRef-16;
       const atTop=diagDrop<.16 && (a>=topAngle||diagDrop<.075);
       if(!zig){
@@ -517,7 +596,7 @@ function analyze(pts,wpts,now){
       }else if(zig==='up'){
         peak=Math.max(peak,a);
         if(diagDrop>=.16||(peak-a>=18&&diagDrop>=.07)){
-          zig='down';beginAttempt(now,pts);sample();ext=a;diagPeakDrop=diagDrop;shoulderDropMax=diagDrop;topHold=0;repFlags=new Set();phase='DOWN';
+          zig='down';beginAttempt(now,pts);sample();followReturn(a,diagDrop,now);ext=a;diagPeakDrop=diagDrop;shoulderDropMax=diagDrop;topHold=0;repFlags=new Set();phase='DOWN';
         }else if(atTop)anchorAtTop(pts,now);
       }else{
         ext=Math.min(ext,a);diagPeakDrop=Math.max(diagPeakDrop,diagDrop);shoulderDropMax=diagPeakDrop;
@@ -545,12 +624,17 @@ function analyze(pts,wpts,now){
     }else if(zig==='up'){
       peak=Math.max(peak,a);
       if(a<peak-10||(viewMode==='front'&&dropRatio>=.14)){
-        zig='down';beginAttempt(now,pts);sample();ext=a;shoulderDropMax=dropRatio;bottomHold=1;topHold=0;
+        zig='down';beginAttempt(now,pts);sample();followReturn(a,dropRatio,now);ext=a;shoulderDropMax=dropRatio;bottomHold=1;topHold=0;
         if(kneeFlagActive)repFlags.add('knees down');
 
         phase='DOWN';
       }
     }else if(zig==='down'||zig==='return'){
+      if(turningDown(a,dropRatio,now)){
+        finishPartial(viewMode);
+        armNextDescent(a,dropRatio,now,pts,sample);
+      }
+      followReturn(a,dropRatio,now);
       ext=ext?Math.min(ext,a):a;
       shoulderDropMax=Math.max(shoulderDropMax,dropRatio);
       if(kneeFlagActive)repFlags.add('knees down');
@@ -558,7 +642,7 @@ function analyze(pts,wpts,now){
       if(a>ext+6||(viewMode==='front'&&dropRatio<=shoulderDropMax-.08&&a>=ext+4)){
         zig='return';phase='UP';
       }
-      if(a>=top-6||(zig==='return'&&a>=peak-12&&now-repStart>=250)){
+      if(a>=top-6||(zig==='return'&&peak>=top&&a>=peak-12&&now-repStart>=250)){
         if(zig==='return'&&now-repStart>=180){
           recordRep(ext,peak,shoulderDropMax,repFlags,now,viewMode);
         }
@@ -701,7 +785,12 @@ $('resetCamera').onclick=connectCamera;
 $('cameraSource').onchange=()=>{if(ready)return connectCamera()};
 navigator.mediaDevices?.addEventListener?.('devicechange',refreshCameras);
 $('startBtn').onclick=()=>{if(!ready||!startTrial())return;hipBase=null;hipRefs=[null,null];mode='setup';running=false;locked=null;stableSince=0;sceneRef=null;handRef=[];supportBadAt=0;resetIssues();lastValidPoseAt=0;lastOk=0;clearRep();phase='SETUP';wentDown=false;zig=null;repFlags=new Set();lastFeedback='';angleSmooth=null;kneeFrames=0;diagArm=null;diagDrop=0;topShoulderSpan=0;shoulderDropMax=0;message('Get in push-up position','Arms and legs straight, knees off the floor to lock the ground.');buttons();status('Waiting for initial plank lock…')};
-$('stopBtn').onclick=()=>{stopTrial();clearRep();mode='idle';running=false;locked=null;phase='READY';buttons();updateStats();message('Session stopped',($('trialReport').textContent||'')+' · '+`${clean} clean · ${flagged} flagged · ${uncertain} uncertain overall${trials.length?' — click Download CSV to save your set.':''}`);status('Stopped. Your counts remain visible.')};
+$('stopBtn').onclick=()=>{
+  const now=performance.now();
+  if(running&&partialReady()&&now-lastGoodAt<=MAX_REP_GAP_MS&&angleSmooth>=attempt.high-8){
+    finishPartial($('view').value);
+  }
+  stopTrial();clearRep();mode='idle';running=false;locked=null;phase='READY';buttons();updateStats();message('Session stopped',($('trialReport').textContent||'')+' · '+`${clean} clean · ${flagged} flagged · ${uncertain} uncertain overall${trials.length?' — click Download CSV to save your set.':''}`);status('Stopped. Your counts remain visible.')};
 $('testing').onchange=$('variation').onchange=configureTest;
 $('resetBtn').onclick=()=>{if(trial||trials.length&&!confirm('Clear all recorded trials and counts? Download the CSV first if you need it.'))return;
   trials=[];uncertain=0;depthPasses=0;$('trialReport').textContent='';$('lastCheck').textContent='';clean=0;flagged=0;repHistory=[];phase='READY';wentDown=false;kneeFlagDuringRep=false;repFlags=new Set();downFrames=upFrames=0;zig=null;lastRepAt=0;lastFeedback='';updateStats();status('Counts and CSV log reset.')};
@@ -709,14 +798,14 @@ function exportCSV(){
   const headers=['Rep','Time','View','Result','Flags','Min Elbow Angle (deg)','Depth Target (deg)','Shoulder Drop (%)',
     'Trial ID','Variation','Expected Reps','Trial Count','Trial Seconds','Trial Start UTC','Skipped Attempts',
     'Hip Baseline (%)','Peak Hip Change (%)','Sustained Hip Deviation (ms)','Min Knee Angle (deg)',
-    'Mean Arm Visibility (%)','Tracking Coverage (%)','Hip Coverage (%)','Knee Coverage (%)','Assessment Notes','Rep Duration (ms)','Depth Result','Left Hip Reference (%)','Right Hip Reference (%)','Count Method','Longest Arm Gap (ms)','Samples','Missed Samples','Tracking Issue','Peak Shoulder Travel (%)','Recent FPS'];
+    'Mean Arm Visibility (%)','Tracking Coverage (%)','Hip Coverage (%)','Knee Coverage (%)','Assessment Notes','Rep Duration (ms)','Depth Result','Left Hip Reference (%)','Right Hip Reference (%)','Count Method','Longest Arm Gap (ms)','Samples','Missed Samples','Tracking Issue','Peak Shoulder Travel (%)','Recent FPS','Max Elbow Angle (deg)','Calibrated Top (deg)','Return Angle (deg)','Extension Travel (deg)','Return Height (%)','Extension Result','Elbow Range (deg)'];
   const rows=[headers];
   for(const t of trials){
     if(!t.started)continue;
     const records=repHistory.filter(r=>r.trial===t.id);
     const meta=[t.id,t.label,t.expected,records.length,(elapsed(t)/1000).toFixed(1),t.time,t.skipped];
     for(const r of records)rows.push([r.rep,r.time,r.view,r.status,r.flags,r.minElbowAngle,r.depthTarget,r.dropPct,...meta,
-      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs,r.method,...r.details]);
+      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs,r.method,...r.details,...r.range]);
     for(const event of t.events){
       const row=['',event.time,t.view,'Skipped','','','','',...meta];
       row[20]=event.coverage;row[23]=event.reason;row[24]=event.duration;
