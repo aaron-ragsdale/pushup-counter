@@ -30,6 +30,9 @@
 <label>Expected reps <input type="number" id="expected" min="1" max="999" step="1" value="10" required></label>
 </div>
 <p id="guidance"></p>
+<div style="border-top:1px solid #365066;padding-top:8px;margin-top:10px">
+<strong>Model comparison</strong> · <span id="mlStatus" style="color:#9edfc7">Ready for diagonal testing</span>
+<p class="small">Experimental · Full, shallow or knee-supported. Models run locally in diagonal view. Predictions do not change counts or form flags.</p></div>
 <p class="small">Labels and targets are for comparison only. Download one CSV for all trials before resetting or leaving this page.</p>
 </div>
 </section>
@@ -41,6 +44,61 @@
 </main>
 <script type="module">
 import {PoseLandmarker,FilesetResolver} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs';
+// Local comparison only. One worker per page. Scoring never waits for inference.
+let engine=null,encode=null,engineStarting=false,sessionID=0;
+const pending=new Map();
+function offline(){
+  engine?.close();engine=null;engineStarting=false;
+  for(const r of pending.values())r.ml='Unavailable';
+  pending.clear();
+  $('mlStatus').textContent='Background models unavailable. Counting still works.';
+}
+function prediction(p){
+  if(p.type==='ready'){$('mlStatus').textContent='Ready for diagonal testing';return}
+  if(p.id==null)return; // Continuous windows are never interpreted as reps.
+  const r=pending.get(p.id);
+  if(!r)return;
+  pending.delete(p.id);
+  r.ml=p.status;
+  r.pred=p;
+  if(r===repHistory.at(-1)){
+    $('mlStatus').textContent=p.status==='ok'
+      ?'Rep '+r.rep+' · Random forest: '+p.forest+' · TCN: '+p.tcn
+      :'Rep '+r.rep+' · Insufficient motion data';
+  }
+}
+async function startModels(){
+  if(typeof Worker==='undefined'||engineStarting)return;
+  if(engine){engine.reset();return}
+  engineStarting=true;
+  try{
+    const [sdk,adapter,res]=await Promise.all([import('./vendor/motion.mjs'),import('./features.mjs'),fetch('./models/pushup.json')]);
+    if(!res.ok)throw Error('Model unavailable');
+    const model=await res.json();
+    if(model.channels.join()!==adapter.channels.join())throw Error('Incompatible motion inputs');
+    encode=adapter.features;
+    engine=sdk.createMotionEngine(model,prediction,offline);
+    engineStarting=false;
+  }catch{offline()}
+}
+function emit(time,angle,span,knee,leg,pts,id){
+  if(!$('testing').checked||!engine)return;
+  try{
+    let key;
+    if(id!=null){
+      key=sessionID+'-'+id;
+      const r=repHistory.at(-1);
+      r.ml='Pending';pending.set(key,r);
+    }
+    engine.sample(time,encode(angle,span,knee,leg,pts),key);
+  }catch{offline()}
+}
+function modelFields(r){
+  const p=r.pred;
+  return [r.ml,p?.forest,p?.tcn,p?.scores?Math.max(...p.scores.forest).toFixed(3):'',
+    p?.scores?Math.max(...p.scores.tcn).toFixed(3):'',r.rawMin,r.poseMin];
+}
+
 const WASM='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm';
 const MODEL={smooth:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',standard:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task'};
 const W=960,H=540,$=id=>document.getElementById(id),video=$('video'),canvas=$('canvas'),ctx=canvas.getContext('2d');
@@ -468,6 +526,8 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode,partial=fa
   $('lastCheck').textContent=lastFeedback;
   if((hipCoverage<.6||kneeCoverage<.6)&&viewMode!=='front')$('lastCheck').textContent+=Number.isFinite(hipBase)?'. Keep a full leg in view.':'. Recalibrate with shoulder, hip and ankle visible.';
   repHistory.push({
+    ml:viewMode==='3d'&&$('testing').checked?'No window':'Off',
+    rawMin:form.rawMin?.toFixed(2),poseMin:form.poseMin?.toFixed(2),
     cue,legs:form.legs.flatMap(legSummary),range,method:limited?'Shoulder assisted':'Standard',details:evidence(),depthResult,rep:repNum,trial:trial?.id,time:new Date().toLocaleTimeString(),view:viewMode,
     status:result,flags:why.join('; ')||'None',notes:notes.join('; '),
     minElbowAngle:extAngle.toFixed(2),depthTarget,dropPct:pct(dropRatio),
@@ -479,7 +539,8 @@ function recordRep(extAngle,peakAngle,dropRatio,flagsSet,now,viewMode,partial=fa
   });
   lastRepAt=now;
 }
-function analyze(pts,wpts,now){
+function analyze(pts,wpts,now,original,world){
+  const before=total();
   const viewMode=$('view').value;
   const inAttempt=running&&(zig==='down'||zig==='return');
   if(inAttempt){repSamples++;followShoulder(pts,now);attempt.maxGap=Math.max(attempt.maxGap,Math.round(now-lastGoodAt))}
@@ -502,6 +563,12 @@ function analyze(pts,wpts,now){
   }
   const ar=video.videoWidth&&video.videoHeight?video.videoWidth/video.videoHeight:16/9,q=p=>({x:p.x*ar,y:p.y});
   const raw=computeArmAngle(pts,wpts,ar,viewMode,activeIdx);
+  let unfiltered=NaN;
+  if(original){
+    const selected=diagArm;
+    unfiltered=computeArmAngle(original,world,ar,viewMode,activeIdx);
+    diagArm=selected;
+  }
   if(!Number.isFinite(raw))return lost('Pose angle temporarily unavailable.','Angle unavailable');
   if(running&&now-lastGoodAt>MAX_REP_GAP_MS){
     const bridge=inAttempt&&viewMode==='3d'&&attempt.continuous&&missedSamples>0&&
@@ -623,6 +690,8 @@ function analyze(pts,wpts,now){
   lastGoodAt=now;
   if(running){
     const sample=()=>{
+      if(Number.isFinite(unfiltered))form.rawMin=Math.min(form.rawMin??Infinity,unfiltered);
+      form.poseMin=Math.min(form.poseMin??Infinity,raw);
       for(const leg of legs){
         if(!Number.isFinite(leg.bend))continue;
         const y=pts[25+leg.side].y;
@@ -706,6 +775,7 @@ function analyze(pts,wpts,now){
       }
     }
   }
+  if(running&&diagonal)emit(now,angleSmooth,shoulderToWristY,kneeAngle,kneeLeg,pts,total()>before?total():null);
   const live=[...repFlags];
   $('feedback').textContent=((lastFeedback?lastFeedback+' ':'')+(running&&live.length?'Current rep: '+live.join(', ')+'.':''))||'Keep your body in frame and move through a full rep.';
   $('diagnostics').textContent=`Elbow ${Math.round(angleSmooth)}° · Drop ${Math.round((viewMode==='3d'?diagDrop:topShoulderSpan>0?cl(1-(refWrist.y-refShoulder.y)/topShoulderSpan,0,1):0)*100)}% · Knee ${Number.isFinite(kneeAngle)?Math.round(kneeAngle)+'°':'n/a'} · Hip Δ ${Number.isFinite(hipChange)?pct(hipChange)+'%':'n/a'} · clr ${Number.isFinite(clr)?Math.round(clr*100)+'%':'n/a'} · ${viewMode.toUpperCase()} · ${delegate} · ${Math.round(fps*10)/10} FPS`;
@@ -724,7 +794,7 @@ function render(){ctx.fillStyle='#101b2a';ctx.fillRect(0,0,W,H);if(video.readySt
   }else if(locked){const yAt=x=>flY(locked,x);ctx.save();ctx.strokeStyle='#5ee7ff';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(W,yAt(0)*H);ctx.lineTo(0,yAt(1)*H);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#5ee7ff';for(const [x,y] of [[locked.hx,locked.hy],[locked.fx,locked.fy]]){ctx.beginPath();ctx.arc((1-x)*W,y*H,7,0,7);ctx.fill()}ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('GROUND (locked)',12,Math.max(22,Math.min(yAt(0),yAt(1))*H-12));ctx.restore()}
   else{const y=Number($('floor').value)/100*H;ctx.save();ctx.strokeStyle='#ffdf78';ctx.lineWidth=3;ctx.setLineDash([14,9]);ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#ffdf78';ctx.font='bold 17px system-ui';ctx.textAlign='left';ctx.fillText('FLOOR (slider fallback)',12,Math.max(22,y-12));if(liveC)for(const p of [liveC.hp,liveC.fp]){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,6,0,7);ctx.fill()}ctx.restore()}
 }
-function loop(now){if(['run','countdown'].includes(mode)&&poseLastAt&&now-poseLastAt>LOST_POSE_GRACE)guardIssue('lost','Camera frames or pose tracking stopped.',now,LOST_POSE_GRACE);tick();if(ready&&video.readyState>=2&&video.currentTime!==lastFrame&&now-lastInfer>=frameInterval){try{const start=performance.now(),result=landmarker.detectForVideo(video,start);tracking=(result.landmarks||[]).map(l=>smoothLm(l,'i',start));worldT=(result.worldLandmarks||[]).map((l,i)=>smoothLm(l,'w',start,tracking[i]||[]));lastInfer=performance.now();lastFrame=video.currentTime;fpsFrames++;if(!fpsStart)fpsStart=lastInfer;if(lastInfer-fpsStart>1100){fps=fpsFrames*1000/(lastInfer-fpsStart);fpsFrames=0;fpsStart=lastInfer}$('fps').textContent=fps.toFixed(1);analyze(tracking[0]||null,worldT[0]||null,lastInfer);poseLastAt=lastInfer}catch(e){status('Pose inference failed: '+e.message)}}render();requestAnimationFrame(loop)}
+function loop(now){if(['run','countdown'].includes(mode)&&poseLastAt&&now-poseLastAt>LOST_POSE_GRACE)guardIssue('lost','Camera frames or pose tracking stopped.',now,LOST_POSE_GRACE);tick();if(ready&&video.readyState>=2&&video.currentTime!==lastFrame&&now-lastInfer>=frameInterval){try{const start=performance.now(),result=landmarker.detectForVideo(video,start);tracking=(result.landmarks||[]).map(l=>smoothLm(l,'i',start));worldT=(result.worldLandmarks||[]).map((l,i)=>smoothLm(l,'w',start,tracking[i]||[]));lastInfer=performance.now();lastFrame=video.currentTime;fpsFrames++;if(!fpsStart)fpsStart=lastInfer;if(lastInfer-fpsStart>1100){fps=fpsFrames*1000/(lastInfer-fpsStart);fpsFrames=0;fpsStart=lastInfer}$('fps').textContent=fps.toFixed(1);analyze(tracking[0]||null,worldT[0]||null,lastInfer,result.landmarks?.[0],result.worldLandmarks?.[0]);poseLastAt=lastInfer}catch(e){status('Pose inference failed: '+e.message)}}render();requestAnimationFrame(loop)}
 let deviceListVersion=0;
 async function refreshCameras(){
   if(!navigator.mediaDevices?.enumerateDevices)return;
@@ -840,7 +910,12 @@ $('cameraBtn').onclick=connectCamera;
 $('resetCamera').onclick=connectCamera;
 $('cameraSource').onchange=()=>{if(ready)return connectCamera()};
 navigator.mediaDevices?.addEventListener?.('devicechange',refreshCameras);
-$('startBtn').onclick=()=>{if(!ready||!startTrial())return;hipBase=null;hipRefs=[null,null];mode='setup';running=false;locked=null;stableSince=0;sceneRef=null;handRef=[];supportBadAt=0;resetIssues();lastValidPoseAt=0;lastOk=0;clearRep();phase='SETUP';wentDown=false;zig=null;repFlags=new Set();lastFeedback='';angleSmooth=null;kneeFrames=0;diagArm=null;diagDrop=0;topShoulderSpan=0;shoulderDropMax=0;message('Get in push-up position','Arms and legs straight, knees off the floor to lock the ground.');buttons();status('Waiting for initial plank lock…')};
+$('startBtn').onclick=()=>{if(!ready||!startTrial())return;
+  if($('testing').checked){
+    $('mlStatus').textContent=$('view').value==='3d'?'Collecting motion…':'Diagonal view only';
+    if($('view').value==='3d')startModels();
+  }
+  hipBase=null;hipRefs=[null,null];mode='setup';running=false;locked=null;stableSince=0;sceneRef=null;handRef=[];supportBadAt=0;resetIssues();lastValidPoseAt=0;lastOk=0;clearRep();phase='SETUP';wentDown=false;zig=null;repFlags=new Set();lastFeedback='';angleSmooth=null;kneeFrames=0;diagArm=null;diagDrop=0;topShoulderSpan=0;shoulderDropMax=0;message('Get in push-up position','Arms and legs straight, knees off the floor to lock the ground.');buttons();status('Waiting for initial plank lock…')};
 $('stopBtn').onclick=()=>{
   const now=performance.now();
   if(running&&partialReady()&&now-lastGoodAt<=MAX_REP_GAP_MS&&angleSmooth>=attempt.high-8){
@@ -849,20 +924,21 @@ $('stopBtn').onclick=()=>{
   stopTrial();clearRep();mode='idle';running=false;locked=null;phase='READY';buttons();updateStats();message('Session stopped',($('trialReport').textContent||'')+' · '+`${clean} clean · ${flagged} flagged · ${uncertain} uncertain overall${trials.length?' — click Download CSV to save your set.':''}`);status('Stopped. Your counts remain visible.')};
 $('testing').onchange=$('variation').onchange=configureTest;
 $('resetBtn').onclick=()=>{if(trial||trials.length&&!confirm('Clear all recorded trials and counts? Download the CSV first if you need it.'))return;
+  sessionID++;pending.clear();$('mlStatus').textContent='Ready for diagonal testing';
   trials=[];uncertain=0;depthPasses=0;$('trialReport').textContent='';$('lastCheck').textContent='';clean=0;flagged=0;repHistory=[];phase='READY';wentDown=false;kneeFlagDuringRep=false;repFlags=new Set();downFrames=upFrames=0;zig=null;lastRepAt=0;lastFeedback='';updateStats();status('Counts and CSV log reset.')};
 function exportCSV(){
   const headers=['Rep','Time','View','Result','Flags','Min Elbow Angle (deg)','Depth Target (deg)','Shoulder Drop (%)',
     'Trial ID','Variation','Expected Reps','Trial Count','Trial Seconds','Trial Start UTC','Skipped Attempts',
     'Hip Baseline (%)','Peak Hip Change (%)','Sustained Hip Deviation (ms)','Min Knee Angle (deg)',
     'Mean Arm Visibility (%)','Tracking Coverage (%)','Hip Coverage (%)','Knee Coverage (%)','Assessment Notes','Rep Duration (ms)','Depth Result','Left Hip Reference (%)','Right Hip Reference (%)','Count Method','Longest Arm Gap (ms)','Samples','Missed Samples','Tracking Issue','Peak Shoulder Travel (%)','Recent FPS','Max Elbow Angle (deg)','Calibrated Top (deg)','Return Angle (deg)','Extension Travel (deg)','Return Height (%)','Extension Result','Elbow Range (deg)',
-    ...['Left','Right'].flatMap(side=>['Median Knee Minus Ankle Y (% frame)','Knee Y Travel (% frame)','Raised Foot Samples (%)','Leg Samples'].map(name=>side+' '+name)),'Knee Evidence'];
+    ...['Left','Right'].flatMap(side=>['Median Knee Minus Ankle Y (% frame)','Knee Y Travel (% frame)','Raised Foot Samples (%)','Leg Samples'].map(name=>side+' '+name)),'Knee Evidence','Model Status','Random Forest','TCN','Forest Score','TCN Score','Raw Min Elbow (deg)','Filtered Pose Min Elbow (deg)'];
   const rows=[headers];
   for(const t of trials){
     if(!t.started)continue;
     const records=repHistory.filter(r=>r.trial===t.id);
     const meta=[t.id,t.label,t.expected,records.length,(elapsed(t)/1000).toFixed(1),t.time,t.skipped];
     for(const r of records)rows.push([r.rep,r.time,r.view,r.status,r.flags,r.minElbowAngle,r.depthTarget,r.dropPct,...meta,
-      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs,r.method,...r.details,...r.range,...r.legs,r.cue]);
+      r.baseline,r.hip,r.sustained,r.knee,r.visibility,r.tracking,r.hipCoverage,r.kneeCoverage,r.notes,r.duration,r.depthResult,...r.refs,r.method,...r.details,...r.range,...r.legs,r.cue,...modelFields(r)]);
     for(const event of t.events){
       const row=['',event.time,t.view,'Skipped','','','','',...meta];
       row[20]=event.coverage;row[23]=event.reason;row[24]=event.duration;
@@ -875,7 +951,8 @@ function exportCSV(){
   rows.push(['Summary','','','Clean: '+clean,'Flagged: '+flagged,'Total: '+total(),'Uncertain: '+uncertain]);
   return rows.map(row=>headers.map((_,i)=>'"'+String(row[i]??'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
 }
-$('csvBtn').onclick=()=>{
+$('csvBtn').onclick=async()=>{
+  for(let i=0;i<25&&pending.size;i++)await new Promise(done=>setTimeout(done,20));
   const csv=exportCSV();
   const blob=new Blob([csv],{type:'text/csv;charset=utf-8;'});
   const url=URL.createObjectURL(blob);
